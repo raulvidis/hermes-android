@@ -12,10 +12,13 @@ import java.lang.reflect.Modifier
 
 class PairingManagerTest {
 
+    private lateinit var prefs: SharedPreferences
+
     @Before
     fun setup() {
         clearCache()
-        val prefs = mockk<SharedPreferences>(relaxed = true)
+        prefs = mockk(relaxed = true)
+        // Legacy 6-char stored code: older builds' codes stay valid (finding #16).
         every { prefs.getString("pairing_code", "") } returns "ABC123"
         val context = mockk<Context>()
         every { context.getSharedPreferences("hermes_bridge_prefs", Context.MODE_PRIVATE) } returns prefs
@@ -56,5 +59,22 @@ class PairingManagerTest {
     @Test
     fun `token without bearer prefix rejected`() {
         assertFalse(PairingManager.validateToken("ABC123"))
+    }
+
+    @Test
+    fun `generated codes are 12 characters`() {
+        // Finding #16: new codes are 12 chars (32^12 keyspace); legacy
+        // stored 6-char codes (setup above) still validate.
+        org.junit.Assert.assertEquals(12, PairingManager.regenerateCode().length)
+    }
+
+    @Test
+    fun `rotation to a longer code takes effect`() {
+        // Finding #16: rotation replaces the accepted code — the legacy
+        // 6-char code stops working, the new 12-char one validates.
+        val rotated = PairingManager.regenerateCode()
+        org.junit.Assert.assertEquals(12, rotated.length)
+        assertTrue(PairingManager.validateToken("Bearer $rotated"))
+        assertFalse(PairingManager.validateToken("Bearer ABC123"))
     }
 }

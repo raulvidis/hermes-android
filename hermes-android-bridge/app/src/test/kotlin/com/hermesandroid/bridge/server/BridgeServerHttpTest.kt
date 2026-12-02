@@ -187,7 +187,7 @@ class BridgeServerHttpTest {
         call("GET", "/notifications", token = validToken).use { response ->
             // The throttle precedes the token check: a locked-out client is
             // refused even with the right code, so brute force cannot keep
-            // guessing the 6-char code from a blocked IP.
+            // guessing the pairing code from a blocked IP.
             assertEquals(429, response.code)
             assertEquals(
                 "Too many failed authentication attempts. Try again later.",

@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Shared: permission + opt-in toggles, incl. the USB/LAN dev server switch (finding #52). -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:background="@drawable/bg_card_rounded"
+    android:padding="16dp"
+    android:layout_marginBottom="16dp">
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Permissions"
+        android:textSize="13sp"
+        android:textColor="#ED7931"
+        android:fontFamily="monospace"
+        android:textStyle="bold"
+        android:layout_marginBottom="12dp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="48dp"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layout_marginBottom="10dp">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Enable Accessibility Service"
+            android:textSize="13sp"
+            android:textColor="#CCCCCC"
+            android:fontFamily="monospace" />
+
+        <Switch
+            android:id="@+id/switchAccessibility"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:track="@drawable/bg_switch_track"
+            android:thumb="@drawable/bg_switch_thumb" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="48dp"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layout_marginBottom="10dp">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Enable Status Overlay"
+            android:textSize="13sp"
+            android:textColor="#CCCCCC"
+            android:fontFamily="monospace" />
+
+        <Switch
+            android:id="@+id/switchOverlay"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:track="@drawable/bg_switch_track"
+            android:thumb="@drawable/bg_switch_thumb" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="48dp"
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Screen Recording Granted"
+            android:textSize="13sp"
+            android:textColor="#CCCCCC"
+            android:fontFamily="monospace" />
+
+        <Switch
+            android:id="@+id/switchScreenRecord"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:track="@drawable/bg_switch_track"
+            android:thumb="@drawable/bg_switch_thumb" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layout_marginTop="10dp">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Termux Auto-Revival (opt-in)"
+            android:textSize="13sp"
+            android:textColor="#CCCCCC"
+            android:fontFamily="monospace" />
+
+        <Switch
+            android:id="@+id/switchRevival"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:track="@drawable/bg_switch_track"
+            android:thumb="@drawable/bg_switch_thumb" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layout_marginTop="10dp">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Local dev server (:8765, off by default)"
+            android:textSize="13sp"
+            android:textColor="#CCCCCC"
+            android:fontFamily="monospace" />
+
+        <Switch
+            android:id="@+id/switchDevServer"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:track="@drawable/bg_switch_track"
+            android:thumb="@drawable/bg_switch_thumb" />
+    </LinearLayout>
+</LinearLayout>

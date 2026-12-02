@@ -57,6 +57,8 @@ android {
     testOptions {
         unitTests {
             isReturnDefaultValues = true
+            // Finding #49/#52: layout inflation tests need the real resources.
+            isIncludeAndroidResources = true
         }
     }
 }
