@@ -196,7 +196,7 @@ yourself, and needs Termux's *Allow external apps* enabled — see
 **Android app (Kotlin):**
 - AccessibilityService reads the UI tree and performs taps/types/swipes
 - WebSocket client (OkHttp) connects out to the Hermes server
-- Ktor HTTP server on port 8765 for local/USB development (fixed port)
+- Ktor HTTP server on port 8765 for local/USB development (fixed port, opt-in via the in-app toggle)
 - Pairing code authentication
 - Screenshot capture via AccessibilityService API
 - Terminal-themed UI
@@ -215,8 +215,9 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
   drops the live relay session and re-dials with the new one; `android_setup`
   pushes a new code to an already-running relay and closes sessions using the old
   one
-- Phone connects out to the relay — but it also listens on `0.0.0.0:8765` for
-  direct USB/LAN use, with no toggle, so it is reachable from the local network
+- Phone connects out to the relay — and it listens on `0.0.0.0:8765` for direct
+  USB/LAN use only when the in-app dev-server toggle is on (off by default),
+  so relay-mode users expose nothing on the local network
 - `wss://` when you ask for it: the scheme you type wins, and a bare relay host
   dials plaintext `ws://` (the phone cannot know whether the relay was given a
   certificate). `android_setup` prints the address with the scheme the relay is
