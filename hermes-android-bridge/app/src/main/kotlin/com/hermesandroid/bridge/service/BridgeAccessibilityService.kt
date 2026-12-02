@@ -112,6 +112,10 @@ class BridgeAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        // Finding #42: wire the dead lifecycle functions — release the
+        // recorder thread and drop any held wake lock on the way out.
+        com.hermesandroid.bridge.media.ScreenRecorder.release()
+        com.hermesandroid.bridge.power.WakeLockManager.forceRelease()
         com.hermesandroid.bridge.executor.ActionExecutor.shutdownTts()
         instance = null
         super.onDestroy()

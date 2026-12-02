@@ -15,8 +15,6 @@
     <!-- Microphone for ambient sound / voice capture (Phase 1 Ohren) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
-    <!-- Screenshots via MediaProjection (Phase 2 enhancement) -->
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <!-- Query all installed apps (Android 11+) -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />

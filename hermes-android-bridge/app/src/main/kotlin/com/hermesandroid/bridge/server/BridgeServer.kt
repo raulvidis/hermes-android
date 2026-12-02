@@ -1,5 +1,6 @@
 package com.hermesandroid.bridge.server
 
+import android.content.Context
 import com.hermesandroid.bridge.auth.PairingManager
 import io.ktor.http.*
 import io.ktor.serialization.gson.*
@@ -12,6 +13,34 @@ import io.ktor.server.response.*
 
 object BridgeServer {
     private var server: ApplicationEngine? = null
+
+    /**
+     * Finding #1: the local HTTP server is OFF by default and only runs
+     * behind the explicit USB/LAN dev toggle in the UI. Relay mode never
+     * starts it, so relay-only users expose nothing on the LAN.
+     */
+    private const val PREFS_NAME = "hermes_bridge_prefs"
+    private const val KEY_DEV_SERVER_ENABLED = "dev_server_enabled"
+
+    private var appContext: Context? = null
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    fun isDevModeEnabled(): Boolean {
+        val prefs = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?: return false
+        return prefs.getBoolean(KEY_DEV_SERVER_ENABLED, false)
+    }
+
+    fun setDevModeEnabled(enabled: Boolean) {
+        appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(KEY_DEV_SERVER_ENABLED, enabled)?.apply()
+        if (enabled) start() else stop()
+    }
+
+    fun isRunning(): Boolean = server != null
 
     // Per-IP auth throttle — defends the 0.0.0.0:8765 bind against
     // brute-forcing the pairing code (see AuthRateLimiter).
