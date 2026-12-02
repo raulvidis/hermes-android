@@ -3,6 +3,7 @@ package com.hermesandroid.bridge.executor
 import android.view.accessibility.AccessibilityNodeInfo
 import com.hermesandroid.bridge.model.NodeBounds
 import com.hermesandroid.bridge.model.ScreenNode
+import com.hermesandroid.bridge.model.buildNodeId
 import com.hermesandroid.bridge.security.SensitiveText
 import com.hermesandroid.bridge.service.BridgeAccessibilityService
 
@@ -42,8 +43,13 @@ object ScreenReader {
         info.getBoundsInScreen(r)
         val rect = if (includeBounds) NodeBounds(r.left, r.top, r.right, r.bottom) else null
 
-        // Stable ID: path in tree + bounds (survives re-reads unlike hashCode)
-        val nodeId = "${info.packageName ?: "?"}_${info.className ?: "?"}_${path}_${r.left}_${r.top}_${r.right}_${r.bottom}"
+        // Bounds are always read: they feed nodeId construction (finding #17).
+        // IDs are single-snapshot-only (finding #47) — any scroll, resize,
+        // or sibling insertion renumbers paths and moves bounds.
+        val nodeId = buildNodeId(
+            info.packageName?.toString(), info.className?.toString(), path,
+            r.left, r.top, r.right, r.bottom
+        )
 
         val children = (0 until info.childCount)
             .mapNotNull { i ->
@@ -159,7 +165,10 @@ object ScreenReader {
             node.getBoundsInScreen(r)
             val secret = SensitiveText.isSecret(node)
             val hit = mutableMapOf<String, Any?>(
-                "nodeId" to "${node.packageName ?: "?"}_${node.className ?: "?"}_${path}_${r.left}_${r.top}_${r.right}_${r.bottom}",
+                "nodeId" to buildNodeId(
+                    node.packageName?.toString(), node.className?.toString(), path,
+                    r.left, r.top, r.right, r.bottom
+                ),
                 // PII-1: redacted, and flagged so the caller knows why.
                 "text" to SensitiveText.resultText(node),
                 "contentDescription" to SensitiveText.resultContentDescription(node),

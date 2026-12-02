@@ -53,6 +53,12 @@ internal object AppIntentExecutor {
         // tools cover telephony, and settings can be navigated to via open_app).
         // Custom namespace actions (containing a dot) are NOT exempt here, because
         // package-manager actions like android.intent.action.DELETE are also dotted.
+        // Finding #12: the android.settings.* / android.provider.action.*
+        // entries that used to sit here are dead — the prefix rule below
+        // already blocks them. Only the non-prefixed dangerous actions stay
+        // listed. (A strict allowlist was considered and rejected: custom
+        // deep-link actions are a pinned contract — see the
+        // `allows a custom deep-link action` test.)
         val blockedIntents = setOf(
             // Package management — install/uninstall from arbitrary sources
             "android.intent.action.INSTALL_PACKAGE",
@@ -65,33 +71,11 @@ internal object AppIntentExecutor {
             "android.intent.action.ACTION_SHUTDOWN",
             // Telephony — direct dial without confirmation
             "android.intent.action.CALL",
-            "android.intent.action.CALL_PRIVILEGED",
-            // Dangerous settings toggles — permissions, accessibility, dev options
-            "android.settings.ACCESSIBILITY_SETTINGS",
-            "android.settings.APPLICATION_DETAILS_SETTINGS",
-            "android.settings.APPLICATION_DEVELOPMENT_SETTINGS",
-            "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION",
-            "android.settings.MANAGE_UNKNOWN_APP_SOURCES",
-            "android.settings.MANAGE_OVERLAY_PERMISSION",
-            "android.settings.action.MANAGE_OVERLAY_PERMISSION",
-            "android.settings.NOTIFICATION_LISTENER_SETTINGS",
-            "android.settings.USAGE_ACCESS_SETTINGS",
-            "android.settings.VR_LISTENER_SETTINGS",
-            "android.settings.WIFI_SETTINGS",
-            "android.settings.WIRELESS_SETTINGS",
-            "android.settings.AIRPLANE_MODE_SETTINGS",
-            "android.settings.DATA_ROAMING_SETTINGS",
-            "android.settings.SECURITY_SETTINGS",
-            "android.settings.PRIVACY_SETTINGS",
-            "android.settings.BIOMETRIC_ENROLL",
-            "android.settings.ADD_ACCOUNT_SETTINGS",
-            "android.settings.SYNC_SETTINGS",
-            // Unknown app sources (alternate action name)
-            "android.provider.action.MANAGE_UNKNOWN_APP_SOURCES",
-            // App ops — can grant dangerous permissions
-            "android.settings.APP_OPS_SETTINGS"
+            "android.intent.action.CALL_PRIVILEGED"
         )
-        // Block any android.settings.* action that isn't explicitly allowlisted
+        // Block any android.settings.* / android.provider.action.* action —
+        // the prefix rule subsumes the ~20 settings entries that used to be
+        // listed above one by one.
         val blockedPrefixes = listOf(
             "android.settings.",
             "android.provider.action."
@@ -175,29 +159,27 @@ internal object AppIntentExecutor {
         val service = BridgeAccessibilityService.instance
             ?: return ActionResult(false, "Accessibility service not running")
 
-        // Block known-dangerous system broadcasts that can cause DoS or abuse
-        // device resources when fired from an unprivileged bridge context.
-        // Custom namespace actions (containing a dot) are allowed.
-        val blockedBroadcasts = setOf(
-            "android.intent.action.MEDIA_MOUNTED",
-            "android.intent.action.MEDIA_UNMOUNTED",
-            "android.intent.action.MEDIA_EJECT",
-            "android.intent.action.MEDIA_SCANNER_FINISHED",
-            "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
-            "android.intent.action.PACKAGE_ADDED",
-            "android.intent.action.PACKAGE_REMOVED",
-            "android.intent.action.PACKAGE_REPLACED",
-            "android.intent.action.PACKAGE_DATA_CLEARED",
-            "android.intent.action.DEVICE_STORAGE_LOW",
-            "android.intent.action.DEVICE_STORAGE_OK",
-            "android.intent.action.ACTION_SHUTDOWN",
-            "android.intent.action.MASTER_CLEAR",
-            "android.intent.action.FACTORY_RESET"
+        // Finding #22: broadcasts are restricted to app-defined namespaces —
+        // the action must be namespaced (contain a dot) and must not live
+        // under a system prefix. The old 14-entry denylist is subsumed: every
+        // entry started with android.intent.action.* and is now prefix-blocked.
+        // Custom namespace actions (e.g. com.example.SYNC_NOW) stay allowed.
+        val forbiddenBroadcastPrefixes = listOf(
+            "android.",
+            "com.android.",
+            "java.",
+            "javax.",
+            "kotlin.",
+            "com.google.",
+            "google."
         )
         if (action.isBlank()) {
             return ActionResult(false, "Broadcast action is empty")
         }
-        if (action in blockedBroadcasts) {
+        if (!action.contains('.')) {
+            return ActionResult(false, "Broadcast action '$action' is blocked for safety")
+        }
+        if (forbiddenBroadcastPrefixes.any { action.startsWith(it) }) {
             return ActionResult(false, "Broadcast action '$action' is blocked for safety")
         }
 

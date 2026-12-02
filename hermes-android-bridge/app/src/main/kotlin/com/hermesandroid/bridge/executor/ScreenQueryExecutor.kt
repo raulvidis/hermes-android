@@ -4,8 +4,8 @@ import android.content.Intent
 import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
 import com.hermesandroid.bridge.model.ActionResult
-import com.hermesandroid.bridge.model.ScreenNode
 import com.hermesandroid.bridge.model.computeHash
+import com.hermesandroid.bridge.model.countAll
 import com.hermesandroid.bridge.security.SensitiveText
 import com.hermesandroid.bridge.service.BridgeAccessibilityService
 import kotlinx.coroutines.delay
@@ -13,7 +13,8 @@ import kotlinx.coroutines.delay
 /**
  * Read-only screen queries: waitForElement, findNodes, diffScreen,
  * screenHash, describeNode and readWidgets, with the tree helpers they share
- * (findInTree, both countNodes overloads, collectWidgetInfo).
+ * (findInTree, collectWidgetInfo). Node counting is [countAll] on
+ * ScreenNode (finding #17).
  *
  * describeNode is the PII-1 boundary: for a secret field it reports
  * everything needed to act on the node and none of its text.
@@ -27,13 +28,18 @@ internal object ScreenQueryExecutor {
         className: String? = null,
         timeoutMs: Int = 5000
     ): ActionResult {
+        // Finding #20: poll with a light search instead of building the full
+        // tree every 500ms; one full read only on a hit. The timeout itself
+        // is clamped at the transport boundary (CommandDispatcher, RES-1).
         val interval = 500L
         var elapsed = 0L
         while (elapsed < timeoutMs) {
-            val nodes = ScreenReader.readCurrentScreen(false)
-            val found = findInTree(nodes, text, className)
-            if (found != null) {
-                return ActionResult(true, "Element found", found)
+            if (ScreenReader.searchNodes(text, className, null, 1).isNotEmpty()) {
+                val nodes = ScreenReader.readCurrentScreen(false)
+                val found = findInTree(nodes, text, className)
+                if (found != null) {
+                    return ActionResult(true, "Element found", found)
+                }
             }
             delay(interval)
             elapsed += interval
@@ -58,24 +64,12 @@ internal object ScreenQueryExecutor {
         if (currentHash == previousHash) {
             return ActionResult(true, "No changes detected", mapOf("changed" to false, "hash" to currentHash))
         }
-        val nodeCount = countNodes(nodes)
+        val nodeCount = nodes.countAll()
         return ActionResult(true, "Screen changed", mapOf(
             "changed" to true,
             "hash" to currentHash,
             "nodeCount" to nodeCount
         ))
-    }
-
-    private fun countNodes(nodes: List<com.hermesandroid.bridge.model.ScreenNode>): Int {
-        var count = 0
-        fun walk(ns: List<com.hermesandroid.bridge.model.ScreenNode>) {
-            for (n in ns) {
-                count++
-                walk(n.children)
-            }
-        }
-        walk(nodes)
-        return count
     }
 
     fun describeNode(nodeId: String): ActionResult {
@@ -121,12 +115,8 @@ internal object ScreenQueryExecutor {
             return ActionResult(false, "No screen content")
         }
         val hash = nodes.joinToString("|") { it.computeHash() }
-        val count = nodes.sumOf { countNodes(it) }
+        val count = nodes.countAll()
         return ActionResult(true, "Screen hash", mapOf("hash" to hash, "nodeCount" to count))
-    }
-
-    private fun countNodes(node: ScreenNode): Int {
-        return 1 + node.children.sumOf { countNodes(it) }
     }
 
     suspend fun readWidgets(): ActionResult {

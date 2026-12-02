@@ -3,6 +3,7 @@ package com.hermesandroid.bridge.server
 import com.google.gson.JsonObject
 import com.hermesandroid.bridge.event.EventStore
 import com.hermesandroid.bridge.notification.NotificationStore
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.optString
 import com.hermesandroid.bridge.service.BridgeNotificationListener
 
 /**
@@ -17,8 +18,8 @@ import com.hermesandroid.bridge.service.BridgeNotificationListener
 internal object NotificationCommands {
 
     suspend fun notifications(params: JsonObject): Pair<Any, Int> {
-        val limit = params.get("limit")?.asString?.toIntOrNull() ?: 50
-        val since = params.get("since")?.asString?.toLongOrNull() ?: 0L
+        val limit = params.optString("limit")?.toIntOrNull()?.coerceIn(1, 100) ?: 50
+        val since = params.optString("since")?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
         // Dismissed notifications are retained on-device but only
         // served on explicit opt-in — cleared notifications can hold
         // PII the user has already dealt with (#100 follow-up).
@@ -49,8 +50,8 @@ internal object NotificationCommands {
                 "streaming" to false
             ) to 200
         } else {
-            val limit = params.get("limit")?.asString?.toIntOrNull() ?: 50
-            val since = params.get("since")?.asString?.toLongOrNull() ?: 0L
+            val limit = params.optString("limit")?.toIntOrNull()?.coerceIn(1, 200) ?: 50
+            val since = params.optString("since")?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
             val entries = if (since > 0) {
                 EventStore.getSince(since, limit)
             } else {
@@ -62,7 +63,7 @@ internal object NotificationCommands {
     }
 
     suspend fun eventsStream(body: JsonObject): Pair<Any, Int> {
-        val enabled = body.get("enabled")?.asBoolean ?: false
+        val enabled = body.get("enabled")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
         EventStore.setStreaming(enabled)
         return mapOf("success" to true, "streaming" to enabled) to 200
     }

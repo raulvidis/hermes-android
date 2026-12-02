@@ -9,6 +9,8 @@ import com.hermesandroid.bridge.audio.MicrophoneRecordingFiles
 import com.hermesandroid.bridge.audio.MicrophoneRecordingState
 import com.hermesandroid.bridge.executor.ActionExecutor
 import com.hermesandroid.bridge.media.ScreenRecorder
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.err
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.nonBlank
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -24,8 +26,8 @@ import kotlinx.coroutines.withContext
 internal object MediaCommands {
 
     suspend fun speak(body: JsonObject): Pair<Any, Int> {
-        val text = body.get("text")?.asString ?: ""
-        val queue = body.get("queue")?.asInt ?: 1
+        val text = body.nonBlank("text") ?: return err("Missing text")
+        val queue = body.get("queue")?.takeIf { it.isJsonPrimitive }?.asInt ?: 1
         val result = ActionExecutor.speak(text, queue)
         return result to 200
     }

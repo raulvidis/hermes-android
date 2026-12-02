@@ -1,5 +1,3 @@
-@file:Suppress("unused")
-
 package com.hermesandroid.bridge.server
 
 import android.content.Context
@@ -91,6 +89,40 @@ object CommandDispatcher {
     internal fun clampRecordDurationMs(raw: Long?): Long =
         (raw ?: DEFAULT_RECORD_DURATION_MS)
             .coerceIn(MIN_RECORD_DURATION_MS, MAX_RECORD_DURATION_MS)
+
+    /**
+     * Finding #18: input validation at the Kotlin boundary. Direct :8765
+     * callers bypass the Python schemas entirely, and empty strings previously
+     * executed (empty tap_text matched the first node, empty SMS/call still
+     * attempted). Missing/blank fields, unknown enums and out-of-range
+     * numbers return 400; ActionResult failures stay HTTP 200 with
+     * success=false (documented contract — finding #55).
+     */
+    internal object Validation {
+        val DIRECTIONS = setOf("up", "down", "left", "right")
+        val DISTANCES = setOf("short", "medium", "long")
+        val PRESS_KEYS = setOf(
+            "back", "home", "recents", "notifications", "power",
+            "quick_settings", "lock_screen", "take_screenshot", "wake"
+        )
+        val MEDIA_ACTIONS = setOf("play", "pause", "toggle", "next", "previous")
+
+        fun err(message: String): Pair<Any, Int> = mapOf("error" to message) to 400
+
+        fun JsonObject.str(key: String): String? =
+            get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+
+        fun JsonObject.nonBlank(key: String): String? = str(key)?.takeIf { it.isNotBlank() }
+
+        fun JsonObject.optString(key: String): String? =
+            get(key)?.takeIf { it.isJsonPrimitive }?.asString
+
+        fun JsonObject.int(key: String): Int? =
+            get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt
+
+        fun JsonObject.long(key: String): Long? =
+            get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asLong
+    }
 
     /**
      * The body both transports answer with when a route throws (review L1).

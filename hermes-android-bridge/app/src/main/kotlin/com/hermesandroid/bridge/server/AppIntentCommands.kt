@@ -2,6 +2,9 @@ package com.hermesandroid.bridge.server
 
 import com.google.gson.JsonObject
 import com.hermesandroid.bridge.executor.ActionExecutor
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.err
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.nonBlank
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.str
 
 /**
  * App and raw-intent endpoints: POST /open_app, GET /apps, POST /intent and
@@ -27,22 +30,22 @@ internal object AppIntentCommands {
     }
 
     suspend fun intent(body: JsonObject): Pair<Any, Int> {
-        val action = body.get("action")?.asString ?: ""
-        val dataUri = body.get("dataUri")?.asString
-        val extrasObj = body.get("extras")?.asJsonObject
+        val action = body.nonBlank("action") ?: return err("Missing action")
+        val dataUri = body.str("dataUri")
+        val extrasObj = body.get("extras")?.takeIf { it.isJsonObject }?.asJsonObject
         val extras = extrasObj?.let { obj ->
             val map = mutableMapOf<String, String>()
             obj.entrySet().forEach { (k, v) -> map[k] = v.asString }
             map
         }
-        val packageOverride = body.get("packageOverride")?.asString
+        val packageOverride = body.str("packageOverride")
         val result = ActionExecutor.sendIntent(action, dataUri, extras, packageOverride)
         return result to 200
     }
 
     suspend fun broadcast(body: JsonObject): Pair<Any, Int> {
-        val action = body.get("action")?.asString ?: ""
-        val extrasObj = body.get("extras")?.asJsonObject
+        val action = body.nonBlank("action") ?: return err("Missing action")
+        val extrasObj = body.get("extras")?.takeIf { it.isJsonObject }?.asJsonObject
         val extras = extrasObj?.let { obj ->
             val map = mutableMapOf<String, String>()
             obj.entrySet().forEach { (k, v) -> map[k] = v.asString }

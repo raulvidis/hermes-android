@@ -21,6 +21,9 @@ import com.hermesandroid.bridge.service.BridgeAccessibilityService
  */
 internal object DeviceServicesExecutor {
 
+    /** Fixes older than this are flagged stale (finding #21). */
+    const val MAX_LOCATION_AGE_MS = 5 * 60 * 1000L
+
     fun location(): ActionResult {
         val service = BridgeAccessibilityService.instance
             ?: return ActionResult(false, "Accessibility service not running")
@@ -28,10 +31,17 @@ internal object DeviceServicesExecutor {
             !service.hasSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION)) {
             return ActionResult(false, "Location permission not granted. Grant it in Settings > Apps > Hermes Bridge > Permissions.")
         }
+        /** Fixes older than this count as stale (finding #21): a last-known
+         * fix from hours ago must not be reported as the current GPS position
+         * without saying so. The fix is still served — indoor callers may
+         * have nothing fresher — but flagged, so the agent can ask for a
+         * fresh fix instead of navigating on hours-old coordinates. */
+        val maxFreshAgeMs = MAX_LOCATION_AGE_MS
         return try {
             val lm = service.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
             val providers = lm.getProviders(true)
             var best: android.location.Location? = null
+            val now = System.currentTimeMillis()
             for (provider in providers) {
                 @Suppress("DEPRECATION")
                 val loc = lm.getLastKnownLocation(provider) ?: continue
@@ -42,13 +52,16 @@ internal object DeviceServicesExecutor {
             if (best == null) {
                 return ActionResult(false, "No location available. Enable GPS/Location.")
             }
+            val ageMs = now - best.time
             ActionResult(true, "Location", mapOf(
                 "latitude" to best.latitude,
                 "longitude" to best.longitude,
                 "accuracy" to best.accuracy,
                 "altitude" to best.altitude,
                 "provider" to (best.provider ?: "unknown"),
-                "timestamp" to best.time
+                "timestamp" to best.time,
+                "ageMs" to ageMs,
+                "stale" to (ageMs > maxFreshAgeMs)
             ))
         } catch (e: SecurityException) {
             ActionResult(false, "Location permission denied: ${e.message}")
@@ -234,7 +247,8 @@ internal object DeviceServicesExecutor {
     }
 
     fun searchContacts(query: String, limit: Int = 20): ActionResult {
-        val safeLimit = limit.coerceAtMost(100).coerceAtLeast(1)
+        // Finding #24: single query on Phone.CONTENT_URI — no N+1.
+        val safeLimit = limit.coerceIn(1, 100)
         val service = BridgeAccessibilityService.instance
             ?: return ActionResult(false, "Accessibility service not running")
         if (!service.hasSelfPermission(android.Manifest.permission.READ_CONTACTS)) {
@@ -242,34 +256,36 @@ internal object DeviceServicesExecutor {
         }
         return try {
             val results = mutableListOf<Map<String, String?>>()
-            val safeQuery = android.net.Uri.encode(query)
-            val uri = android.net.Uri.withAppendedPath(android.provider.ContactsContract.Contacts.CONTENT_FILTER_URI, safeQuery)
-            val projection = arrayOf(
-                android.provider.ContactsContract.Contacts._ID,
-                android.provider.ContactsContract.Contacts.DISPLAY_NAME
+            // Escape LIKE wildcards so the query is matched literally.
+            val escaped = query
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            val cursor = service.contentResolver.query(
+                android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    android.provider.ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+                    android.provider.ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    android.provider.ContactsContract.CommonDataKinds.Phone.NUMBER
+                ),
+                "${android.provider.ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ? ESCAPE '\\'",
+                arrayOf("%$escaped%"),
+                "${android.provider.ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
             )
-            val cursor = service.contentResolver.query(uri, projection, null, null, "${android.provider.ContactsContract.Contacts.DISPLAY_NAME} ASC")
             cursor?.use {
-                val idIdx = it.getColumnIndex(android.provider.ContactsContract.Contacts._ID)
-                val nameIdx = it.getColumnIndex(android.provider.ContactsContract.Contacts.DISPLAY_NAME)
+                val idIdx = it.getColumnIndex(android.provider.ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
+                val nameIdx = it.getColumnIndex(android.provider.ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numIdx = it.getColumnIndex(android.provider.ContactsContract.CommonDataKinds.Phone.NUMBER)
                 while (it.moveToNext() && results.size < safeLimit) {
-                    val contactId = it.getString(idIdx) ?: continue
                     val name = it.getString(nameIdx) ?: continue
-                    val phoneNumbers = mutableListOf<String>()
-                    val phoneCursor = service.contentResolver.query(
-                        android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                        arrayOf(android.provider.ContactsContract.CommonDataKinds.Phone.NUMBER),
-                        "${android.provider.ContactsContract.CommonDataKinds.Phone.CONTACT_ID} = ?",
-                        arrayOf(contactId),
-                        null
+                    val number = it.getString(numIdx) ?: continue
+                    results.add(
+                        mapOf(
+                            "id" to it.getString(idIdx),
+                            "name" to name,
+                            "phones" to number
+                        )
                     )
-                    phoneCursor?.use { pc ->
-                        val numIdx = pc.getColumnIndex(android.provider.ContactsContract.CommonDataKinds.Phone.NUMBER)
-                        while (pc.moveToNext()) {
-                            pc.getString(numIdx)?.let { num -> phoneNumbers.add(num) }
-                        }
-                    }
-                    results.add(mapOf("id" to contactId, "name" to name, "phones" to phoneNumbers.joinToString(", ")))
                 }
             }
             if (results.isEmpty()) {

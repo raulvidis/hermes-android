@@ -74,6 +74,34 @@ class ActionExecutorSendBroadcastTest {
     }
 
     @Test
+    fun `sendBroadcast rejects a non-namespaced action`() {
+        // Finding #22: only app-defined namespaces pass — a bare action is
+        // not a namespace and must not reach the platform.
+        val result = ActionExecutor.sendBroadcast("SYNC_NOW")
+
+        assertFalse(result.success)
+        assertEquals(
+            "Broadcast action 'SYNC_NOW' is blocked for safety",
+            result.message
+        )
+        verify(exactly = 0) { mockService.sendBroadcast(any()) }
+    }
+
+    @Test
+    fun `sendBroadcast rejects a system-prefixed custom action`() {
+        // Finding #22: the old denylist named 14 android.* actions; the
+        // prefix rule subsumes them all. Anything outside it keeps working.
+        val result = ActionExecutor.sendBroadcast("android.custom.EVIL")
+
+        assertFalse(result.success)
+        assertEquals(
+            "Broadcast action 'android.custom.EVIL' is blocked for safety",
+            result.message
+        )
+        verify(exactly = 0) { mockService.sendBroadcast(any()) }
+    }
+
+    @Test
     fun `sendBroadcast allows custom namespace actions and forwards them`() {
         val result = ActionExecutor.sendBroadcast(
             "com.example.SYNC_NOW",

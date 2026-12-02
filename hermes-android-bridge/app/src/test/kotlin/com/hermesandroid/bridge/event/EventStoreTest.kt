@@ -209,10 +209,12 @@ class EventStoreTest {
 
     @Test
     fun `the source node id encodes package, class and screen bounds`() {
+        // Finding #17: event sources share the single buildNodeId
+        // construction site; the path segment is "event" (no tree path).
         EventStore.add(event(source = sourceNode()))
 
         assertEquals(
-            "com.example.app_android.widget.Button_1_2_3_4",
+            "com.example.app_android.widget.Button_event_1_2_3_4",
             EventStore.getAll(1).single().sourceNodeId,
         )
     }
@@ -246,7 +248,7 @@ class EventStoreTest {
     fun `unknown package and class fall back to question marks in the node id`() {
         EventStore.add(event(source = sourceNode(packageName = null, className = null)))
 
-        assertEquals("?_?_1_2_3_4", EventStore.getAll(1).single().sourceNodeId)
+        assertEquals("?_?_event_1_2_3_4", EventStore.getAll(1).single().sourceNodeId)
     }
 
     @Test
