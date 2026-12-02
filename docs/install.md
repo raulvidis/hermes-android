@@ -59,20 +59,19 @@ Missing grants show up as per-tool failures — see [troubleshooting.md](trouble
 
 Sideload the same APK via `adb install` (USB to the head unit, or `adb connect <ip>:5555`). Grant Accessibility + overlay; skip phone-only perms. For network: `adb forward tcp:8766 tcp:8766` then enter `http://localhost:8766`, or use the relay's `http://<ip>:8766` on the same WiFi. SMS/calls/contacts return errors gracefully.
 
-## Persistent relay (systemd)
+## Persistent relay (systemd user unit)
 
-`contrib/` ships a standalone relay daemon + unit file so the relay survives gateway restarts:
+`contrib/` ships a standalone relay daemon + user unit so the relay survives gateway restarts — no root, no `/opt` paths:
 
 ```bash
-sudo mkdir -p /opt/hermes-android
-sudo cp -r contrib tools /opt/hermes-android/          # unit hardcodes /opt/hermes-android paths
 # ANDROID_BRIDGE_TOKEN (pairing code) + optional ANDROID_RELAY_PORT (default 8766) in ~/.hermes/.env
-sudo cp contrib/hermes-android-relay.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now hermes-android-relay
+mkdir -p ~/.config/systemd/user
+cp contrib/hermes-android-relay.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now hermes-android-relay
 ```
 
-Verify: `systemctl status hermes-android-relay` and `journalctl -u hermes-android-relay -n 20`. The daemon exits at startup if `ANDROID_BRIDGE_TOKEN` is unset.
+Verify: `systemctl --user status hermes-android-relay` and `journalctl --user -u hermes-android-relay -n 20`. The daemon exits at startup if `ANDROID_BRIDGE_TOKEN` is unset. It imports the installed `tools.android_relay` package when available and falls back to a checkout under `~/hermes-android`.
 
 ## Python dev setup
 

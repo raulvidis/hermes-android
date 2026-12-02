@@ -9,7 +9,7 @@ Phone (home WiFi)  ──WebSocket──>  Hermes Server (cloud)  <──HTTP─
                                    relay on port 8766
 ```
 
-The phone connects **out** to your Hermes server — works behind any NAT, no port forwarding, no VPN, no USB. Just a 6-character pairing code.
+The phone connects **out** to your Hermes server — works behind any NAT, no port forwarding, no VPN, no USB. Just a pairing code (12 characters on new installs).
 
 ## Repository Structure
 
@@ -75,7 +75,7 @@ Tell hermes (via Telegram, Discord, etc):
 ```
 Connect to my phone, code is <CODE>
 ```
-Where `<CODE>` is the 6-character pairing code shown in the app.
+Where `<CODE>` is the pairing code shown in the app (12 characters on new installs; older 6-character codes still work).
 
 Hermes will reply with the server address. Enter it in the app and tap **Connect**.
 
@@ -238,9 +238,9 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
 pip install -e ".[dev]"
 python -m pytest tests/
 
-# Android build
+# Android build + unit tests
 cd hermes-android-bridge
-./gradlew assembleDebug
+./gradlew testDebugUnitTest assembleDebug
 ```
 
 ## Roadmap

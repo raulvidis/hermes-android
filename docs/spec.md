@@ -12,7 +12,7 @@ read_when:
 
 - Give an AI agent reliable, remote control of an Android device via AccessibilityService.
 - NAT-friendly connectivity: the phone connects **out** to a relay — no port forwarding, VPN, or USB required for normal use.
-- Simple pairing: a 6-character code, nothing else for the user to configure.
+- Simple pairing: a 12-character code (legacy 6-character codes still work), nothing else for the user to configure.
 - Broad device coverage: phones and Android Automotive (AAOS) head units, degrading gracefully where hardware is absent.
 - Two clean integration paths: hermes-agent plugin (preferred) and legacy `tools/` import, sharing one implementation.
 

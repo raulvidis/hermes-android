@@ -14,7 +14,7 @@ Config lives in `~/.hermes/.env` (only needed for direct USB/LAN; relay mode is 
 | `ANDROID_BRIDGE_URL` | `http://localhost:8766` | env, then `.env` | Relay URL, or direct phone URL for USB/LAN |
 | `ANDROID_BRIDGE_TOKEN` | *(none)* | env, then `.env` | Pairing code for auth headers |
 | `ANDROID_RELAY_PORT` | `8766` | env, then `.env` | Port the relay listens on |
-| `ANDROID_RELAY_HOST` | `localhost` | env, then `.env` | Relay bind address (see #38) |
+| `ANDROID_RELAY_HOST` | `localhost` | env, then `.env` | Relay bind address — set to a reachable interface (e.g. `0.0.0.0`, with TLS below) for remote setup; `localhost` needs a proxy/port-forward and `android_setup` says so |
 | `ANDROID_BRIDGE_TIMEOUT` | `30` | env, then `.env` | HTTP request timeout (seconds) |
 | `ANDROID_RELAY_CERT` | *(none)* | env, then `.env` | TLS certificate; relay then serves `https`/`wss` for **both** the phone and the tools |
 | `ANDROID_RELAY_KEY` | *(none)* | env, then `.env` | TLS private key — both cert and key must be set, or TLS stays off |

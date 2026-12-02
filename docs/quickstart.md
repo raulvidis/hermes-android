@@ -24,7 +24,7 @@ In the Hermes Bridge app:
 
 ## 3. Connect to your Hermes server
 
-Tell hermes: `Connect to my phone, code is <CODE>` (the 6-char code shown in the app). Hermes replies with the server address — enter it in the app and tap **Connect**.
+Tell hermes: `Connect to my phone, code is <CODE>` (the pairing code shown in the app — 12 characters on new installs). Hermes replies with the server address — enter it in the app and tap **Connect**.
 
 ## 4. Try it
 

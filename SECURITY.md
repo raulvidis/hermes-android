@@ -7,7 +7,7 @@ hermes-android gives a remote AI agent full control of an Android device via Acc
 ## Current Security Model
 
 ### Authentication
-- **Pairing code**: A random 6-character alphanumeric code generated on the phone
+- **Pairing code**: A random 12-character alphanumeric code generated on the phone (older 6-character codes stay valid until regenerated)
 - The phone and server must share this code to establish a connection
 - Codes use characters `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no ambiguous 0/O/1/I)
 - **One code, three trust boundaries**: the same secret authenticates the relay

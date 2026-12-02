@@ -21,11 +21,13 @@ mkdir -p "$HOME/.hermes/plugins"
 rm -rf "$PLUGIN_DIR"
 cp -r "$TMP_DIR/hermes-android-plugin" "$PLUGIN_DIR"
 
-# Install Python dependency (aiohttp) if missing
-if ! python3 -c "import aiohttp" 2>/dev/null; then
-    echo "Installing aiohttp..."
-    pip install aiohttp 2>/dev/null || pip3 install aiohttp 2>/dev/null || echo "Warning: could not install aiohttp — install it manually"
-fi
+# Install Python dependencies (aiohttp, requests) if missing
+for dep in aiohttp requests; do
+    if ! python3 -c "import $dep" 2>/dev/null; then
+        echo "Installing $dep..."
+        pip install "$dep" 2>/dev/null || pip3 install "$dep" 2>/dev/null || echo "Warning: could not install $dep — install it manually"
+    fi
+done
 
 echo "✓ hermes-android plugin installed to $PLUGIN_DIR"
 echo "  Restart hermes-gateway, then run /plugins to verify."
