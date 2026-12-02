@@ -4,6 +4,8 @@ All notable changes to this project are documented here. Format based on [Keep a
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
 ### Added
 - `GET /battery` — battery percentage and charge state straight from `BatteryManager` (`getIntProperty(BATTERY_PROPERTY_CAPACITY)`, API 21; `isCharging()`, API 23) instead of scraping the status-bar accessibility node, which mis-reads across OEM skins and device languages. Neither value depends on the accessibility service running, and at `minSdk 26` neither needs a version gate. Fixed response shape — `batteryPercentage` and `charging`, both always present — because the HTTP and relay transports serialise nulls differently (#103).
 - JVM unit coverage for previously untested bridge classes: `EventStore` (ring-buffer eviction and orientation, newest-first ordering, the `since` cursor, streaming-flag semantics, concurrent add/read), `BatteryMonitor` (an unreadable, out-of-range or throwing battery service must read as `null` — never a guessed number), `ScreenRecorder` (precondition ordering, single-use projection-token handling, the 30 s duration cap, temp-file cleanup, serialised handler-thread state machine), `BridgeNotificationListener` (instance publication on connect/disconnect, the 300-entry cap, parse-or-drop on post, mark-not-delete on remove) and `ScreenNode`/`NodeBounds.computeHash`. 117 tests.
@@ -199,7 +201,8 @@ Remediation of the 2026-09-29 security audit. Every High finding, the `.env` inj
 - recycle AccessibilityWindowInfo in findNodeById and readWidgets (#31)
 - recycle AccessibilityWindowInfo in ScreenReader (#32)
 
-[Unreleased]: https://github.com/raulvidis/hermes-android/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/raulvidis/hermes-android/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/raulvidis/hermes-android/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/raulvidis/hermes-android/releases/tag/v0.5.0
 [0.4.1]: https://github.com/raulvidis/hermes-android/releases/tag/v0.4.1
 [0.4.0]: https://github.com/raulvidis/hermes-android/releases/tag/v0.4.0
