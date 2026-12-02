@@ -1,54 +1,59 @@
 import json
 import os
-import responses
+import stat as _stat
+from pathlib import Path as _Path
+
 import pytest
+import responses
 
 # Import tool functions directly (not via registry)
 from tools.android_tool import (
+    _HANDLERS,
+    _SCHEMAS,
+    _pairing_code_error,
+    _update_env_file,
+    android_broadcast,
+    android_call,
+    android_clipboard_read,
+    android_clipboard_write,
+    android_current_app,
+    android_describe_node,
+    android_diff_screen,
+    android_drag,
+    android_event_stream,
+    android_events,
+    android_find_nodes,
+    android_get_apps,
+    android_location,
+    android_long_press,
+    android_macro,
+    android_media,
+    android_mic_fetch,
+    android_mic_record,
+    android_mic_status,
+    android_mic_stop,
+    android_notifications,
+    android_open_app,
+    android_pinch,
     android_ping,
+    android_press_key,
     android_read_screen,
+    android_read_widgets,
+    android_screen_hash,
+    android_screen_record,
+    android_screenshot,
+    android_scroll,
+    android_search_contacts,
+    android_send_intent,
+    android_send_sms,
+    android_setup,
+    android_speak,
+    android_speak_stop,
+    android_swipe,
     android_tap,
     android_tap_text,
     android_type,
-    android_swipe,
-    android_open_app,
-    android_press_key,
-    android_screenshot,
-    android_scroll,
     android_wait,
-    android_get_apps,
-    android_current_app,
-    android_setup,
-    android_clipboard_read,
-    android_clipboard_write,
-    android_notifications,
-    android_long_press,
-    android_drag,
-    android_describe_node,
-    android_screen_hash,
-    android_macro,
-    android_location,
-    android_send_sms,
-    android_call,
-    android_events,
-    android_event_stream,
-    android_screen_record,
-    android_mic_record,
-    android_mic_stop,
-    android_mic_status,
-    android_mic_fetch,
-    android_read_widgets,
-    android_media,
-    android_search_contacts,
-    android_send_intent,
-    android_broadcast,
-    android_speak,
-    android_speak_stop,
-    android_find_nodes,
-    android_diff_screen,
-    android_pinch,
-    _SCHEMAS,
-    _HANDLERS,
 )
 
 
@@ -70,20 +75,10 @@ class TestSchemas:
 
 
 class TestCodeQuality:
-    def test_no_unused_relay_imports_in_setup(self):
-        """Verify android_setup only imports what it uses from android_relay."""
-        import inspect
-        import tools.android_tool as mod
-
-        source = inspect.getsource(mod.android_setup)
-        # is_relay_running was imported but never used — should not appear
-        assert "is_relay_running" not in source, (
-            "is_relay_running is imported but unused in android_setup"
-        )
-        # These should be present (used functions)
-        assert "start_relay" in source
-        assert "is_phone_connected" in source
-
+    # Finding #35: no source-substring tests — setup's relay imports are
+    # covered by ruff F401 (unused imports fail the gate), and the AUTH-1
+    # set_pairing_code coupling is pinned behaviourally by
+    # TestSetupRotatesARunningRelay.
     def test_plugin_copy_registers_all_tools_without_device_specific_values(self):
         import runpy
         from pathlib import Path
@@ -402,13 +397,14 @@ class TestSetup:
         _stub_relay_start(monkeypatch)
 
         written = []
-        real_update = android_tool._update_env_file
+        real_update = android_tool._update_env_values
 
-        def spy(env_path, key, value):
+        # Finding #40: setup batches URL/token/port into one atomic write.
+        def spy(env_path, values):
             written.append(str(env_path))
-            return real_update(env_path, key, value)
+            return real_update(env_path, values)
 
-        monkeypatch.setattr(android_tool, "_update_env_file", spy)
+        monkeypatch.setattr(android_tool, "_update_env_values", spy)
         android_setup("ABC234")
 
         assert written, "android_setup wrote no .env file"
@@ -1652,11 +1648,6 @@ class TestMicFetchErrorRedaction:
 
 
 # ── PY-1: pairing-code validation and .env write hardening ────────────────────
-
-import stat as _stat
-from pathlib import Path as _Path
-
-from tools.android_tool import _pairing_code_error, _update_env_file
 
 
 class TestPairingCodeValidation:

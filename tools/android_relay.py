@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import re
+import ssl
 import threading
 import time
 import uuid
@@ -49,7 +50,7 @@ logger = logging.getLogger("android_relay")
 # mirrors android_tool._env: os.environ wins, .env is the fallback. Kept local
 # rather than imported so this module still runs standalone on a relay host.
 
-_ENV_FILE_CACHE: Optional[dict] = None
+_ENV_FILE_CACHE: dict | None = None
 
 
 def _env_file_vars() -> dict:
@@ -62,19 +63,19 @@ def _env_file_vars() -> dict:
         os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes"), ".env"
     )
     try:
-        with open(env_path, "r", encoding="utf-8") as fh:
+        with open(env_path, encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 key, _, value = line.partition("=")
                 _ENV_FILE_CACHE[key.strip()] = value.strip().strip('"').strip("'")
-    except Exception:
+    except Exception:  # noqa: BLE001 -- missing/unreadable .env is normal
         pass
     return _ENV_FILE_CACHE
 
 
-def _env(key: str) -> Optional[str]:
+def _env(key: str) -> str | None:
     """os.environ first, then ~/.hermes/.env as a fallback."""
     val = os.getenv(key)
     if val:
@@ -105,33 +106,35 @@ class _RelayState:
         self.port: int = port
 
         # asyncio loop running in the background thread
-        self.loop: Optional[asyncio.AbstractEventLoop] = None
-        self.thread: Optional[threading.Thread] = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.thread: threading.Thread | None = None
 
         # aiohttp plumbing
-        self.app: Optional[web.Application] = None
-        self.runner: Optional[web.AppRunner] = None
-        self.site: Optional[web.TCPSite] = None
+        self.app: web.Application | None = None
+        self.runner: web.AppRunner | None = None
+        self.site: web.TCPSite | None = None
 
         # The single connected phone WebSocket (or None)
-        self.phone_ws: Optional[web.WebSocketResponse] = None
+        self.phone_ws: web.WebSocketResponse | None = None
         # The pairing code that session authenticated with (F21). Rotation has to
         # be able to tell a session that proved a now-dead code from one that
         # proved the current one, and it cannot do that from the socket alone.
-        self.phone_ws_code: Optional[str] = None
-        self.phone_ws_lock = asyncio.Lock()  # created lazily in the event loop
+        self.phone_ws_code: str | None = None
+        # Both locks are created lazily in _run_loop (finding #27): creating
+        # an asyncio lock in __init__ binds it outside any event loop.
+        self.phone_ws_lock: asyncio.Lock | None = None
 
         # Pending requests: request_id -> asyncio.Future
         self.pending: dict[str, asyncio.Future] = {}
-        self.pending_lock: Optional[asyncio.Lock] = None  # created lazily
+        self.pending_lock: asyncio.Lock | None = None  # created lazily
 
         # Binary HTTP responses (currently microphone WAV downloads):
         # request_id -> bounded queue of ("message"|"chunk"|"error", payload).
         self.streams: dict[str, asyncio.Queue] = {}
-        self.streams_lock: Optional[asyncio.Lock] = None
+        self.streams_lock: asyncio.Lock | None = None
 
         # Shutdown event
-        self.shutdown_event: Optional[asyncio.Event] = None
+        self.shutdown_event: asyncio.Event | None = None
 
         # Close handshakes of replaced phone sockets, run in the background so a
         # half-dead old socket cannot hold phone_ws_lock. Strong refs: the loop
@@ -141,27 +144,62 @@ class _RelayState:
         # Why _serve() died before it was listening (e.g. the port is already
         # held by another relay). Set together with `ready` by _run_loop so
         # start_relay() fails at once with the cause instead of after 10 s.
-        self.start_error: Optional[BaseException] = None
+        self.start_error: BaseException | None = None
 
 
 # ── Public API (called from sync code) ────────────────────────────────────────
 
 
 def start_relay(pairing_code: str, port: int = 0) -> None:
-    """Start the relay in a background thread.  No-op if already running."""
+    """Start the relay in a background thread.
+
+    Finding #4: never silently keep stale credentials. A re-setup with a
+    new code on the same port updates the live relay; a new port restarts
+    it. Only an identical code+port is a no-op.
+    """
     global _relay_instance
     if port == 0:
         port = _relay_port()
 
+    rotated_state = None
+    restart = False
     with _relay_lock:
         if (
             _relay_instance is not None
             and _relay_instance.thread is not None
             and _relay_instance.thread.is_alive()
         ):
-            logger.info("Relay already running on port %d", _relay_instance.port)
-            return
+            if _relay_instance.port == port:
+                if _relay_instance.pairing_code != pairing_code:
+                    # Same port, new code — apply live, never silently keep
+                    # stale credentials. Falls through to schedule the
+                    # rotation drop outside the lock.
+                    _relay_instance.pairing_code = pairing_code
+                    logger.info("Relay pairing code updated on port %d", port)
+                    rotated_state = _relay_instance
+                else:
+                    logger.info("Relay already running on port %d", port)
+                    return
+            else:
+                restart = True
 
+    if rotated_state is not None:
+        # A session authenticated with the old code would otherwise retain
+        # full device control after rotation — drop it like set_pairing_code
+        # does (android_setup calls that first; this covers direct callers).
+        loop = rotated_state.loop
+        if loop is not None and loop.is_running():
+            asyncio.run_coroutine_threadsafe(
+                _drop_phone_after_rotation(rotated_state), loop
+            )
+        return
+
+    if restart:
+        # Port changed: stop outside the lock (stop_relay takes it), then start fresh.
+        stop_relay()
+        logger.info("Relay port changed — restarting")
+
+    with _relay_lock:
         previous = _relay_instance
         state = _RelayState(pairing_code, port)
         _relay_instance = state
@@ -205,12 +243,26 @@ def _start_error_reason(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+def _reset_auth_state() -> None:
+    """Drop the throttle blocklist (finding #26).
+
+    Auth failure state is module-global while everything else lives on the
+    instance — a stop/start cycle used to keep blocks, so a blocked IP stayed
+    blocked across restarts. Clearing it with the instance keeps one relay
+    generation from policing the next.
+    """
+    with _auth_lock:
+        _auth_failures.clear()
+        _auth_blocked.clear()
+
+
 def stop_relay() -> None:
     """Gracefully stop the relay."""
     global _relay_instance
     with _relay_lock:
         state = _relay_instance
         if state is None:
+            _reset_auth_state()
             return
         _relay_instance = None
 
@@ -227,6 +279,7 @@ def stop_relay() -> None:
             logger.debug("Relay event loop was already closed")
     if state.thread is not None:
         state.thread.join(timeout=5)
+    _reset_auth_state()
     logger.info("Relay stopped")
 
 
@@ -361,21 +414,19 @@ def _run_loop(state: _RelayState, ready: threading.Event) -> None:
         loop.close()
 
 
-def _ssl_context() -> Optional["ssl.SSLContext"]:
+def _ssl_context() -> ssl.SSLContext | None:
     """Build SSL context from env vars if configured.
 
     The gate is the same one `is_tls_configured()` exposes to callers reporting a
     URL, so the scheme they print cannot disagree with what is served here.
     """
-    import ssl as _ssl
-
     cert_path = _env("ANDROID_RELAY_CERT")
     key_path = _env("ANDROID_RELAY_KEY")
 
     if not cert_path or not key_path:
         return None
 
-    ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(cert_path, key_path)
     return ctx
 
@@ -632,14 +683,61 @@ _SENSITIVE_BODY_KEYS = frozenset(
 )
 
 
+# Additional PII spellings (finding #60): the exact set above cannot name
+# every variant a body may carry ("phoneNumber", "recipient", "sms_body",
+# ...), so these match as case-insensitive SUBSTRINGS. New spellings fail
+# closed instead of leaking into DEBUG logs.
+_PII_KEY_SUBSTRINGS = frozenset(
+    {
+        "phone",
+        "recipient",
+        "query",
+        "sms",
+        "otp",
+        "password",
+        "passwd",
+        "token",
+        "secret",
+        "clipboard",
+        "location",
+        "lat",
+        "lon",
+        "address",
+        "contact",
+        "tel",
+        "call",
+        "extra",
+    }
+)
+
+
+def _is_pii_key(key: object) -> bool:
+    if key in _SENSITIVE_BODY_KEYS:
+        return True
+    kl = str(key).lower()
+    return any(sub in kl for sub in _PII_KEY_SUBSTRINGS)
+
+
+def _redact(value):
+    """Recursively redact PII-bearing values; fail closed on unknown shapes."""
+    if isinstance(value, dict):
+        return {
+            k: ("<redacted>" if _is_pii_key(k) else _redact(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact(v) for v in value]
+    return value
+
+
 def _safe_body_repr(body: dict) -> str:
     """JSON repr of a request body with PII-bearing fields redacted."""
     if not body:
         return "{}"
-    redacted = {
-        k: "<redacted>" if k in _SENSITIVE_BODY_KEYS else v for k, v in body.items()
-    }
-    return json.dumps(redacted)[:200]
+    try:
+        return json.dumps(_redact(body))[:200]
+    except (TypeError, ValueError):
+        return "<unserializable body>"
 
 
 async def _handle_ws(request: web.Request, state: _RelayState) -> web.WebSocketResponse:
@@ -806,7 +904,7 @@ async def _on_phone_binary(state: _RelayState, raw: bytes) -> None:
 async def _cleanup_phone(
     state: _RelayState,
     reason: str = "",
-    expected_ws: Optional[web.WebSocketResponse] = None,
+    expected_ws: web.WebSocketResponse | None = None,
 ) -> None:
     """Clean up phone connection and cancel all pending requests."""
     async with state.phone_ws_lock:
@@ -833,7 +931,7 @@ async def _fail_inflight(state: _RelayState, reason: str) -> None:
         pending = dict(state.pending)
         state.pending.clear()
 
-    for rid, fut in pending.items():
+    for _rid, fut in pending.items():
         if not fut.done():
             fut.set_exception(ConnectionError(f"Phone disconnected ({reason})"))
 
@@ -903,7 +1001,7 @@ async def _handle_http(
     if method == "POST":
         try:
             body = await request.json()
-        except Exception:
+        except Exception:  # noqa: BLE001 -- malformed post body is forwarded as empty
             body = {}
 
     command = {
@@ -930,7 +1028,7 @@ async def _handle_http(
 
     try:
         await ws.send_json(command)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 -- send failure is a 502/504, not a crash
         if is_binary_stream:
             async with state.streams_lock:
                 state.streams.pop(request_id, None)
@@ -949,7 +1047,7 @@ async def _handle_http(
     # Wait for the phone's response
     try:
         response_data = await asyncio.wait_for(future, timeout=_RESPONSE_TIMEOUT)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         async with state.pending_lock:
             state.pending.pop(request_id, None)
         logger.warning(
@@ -1026,7 +1124,7 @@ async def _relay_binary_stream(
         # contents, and the checksum was enforced nowhere a caller could see.
         digest = hashlib.sha256()
         total = 0
-        held: Optional[bytes] = None
+        held: bytes | None = None
         while True:
             kind, payload = await asyncio.wait_for(queue.get(), timeout=_RESPONSE_TIMEOUT)
             if kind == "error":
@@ -1046,27 +1144,27 @@ async def _relay_binary_stream(
             stream_event = payload.get("stream") if isinstance(payload, dict) else None
             event_name = stream_event.get("event") if isinstance(stream_event, dict) else None
             if event_name == "error":
-                raise IOError(str(stream_event.get("message", "Phone stream failed")))
+                raise OSError(str(stream_event.get("message", "Phone stream failed")))
             if event_name != "end":
                 raise ValueError("Invalid stream completion event")
             if total != expected_size or int(stream_event.get("bytes", -1)) != total:
-                raise IOError("Recording stream length does not match metadata")
+                raise OSError("Recording stream length does not match metadata")
             expected_sha = str(stream_event.get("sha256", ""))
             if not re.fullmatch(r"[0-9a-f]{64}", expected_sha) or not hmac.compare_digest(
                 digest.hexdigest(), expected_sha
             ):
-                raise IOError("Recording stream checksum mismatch")
+                raise OSError("Recording stream checksum mismatch")
             if held:
                 await response.write(held)
             await response.write_eof()
             return response
-    except asyncio.TimeoutError:
+    except TimeoutError:
         logger.warning("Timed out receiving microphone stream request_id=%s", request_id)
         if response is None:
             return web.json_response({"error": "Phone stream timed out"}, status=504)
         response.force_close()
         return response
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 -- already logged; answer 502 with the id
         logger.warning("Microphone stream failed request_id=%s: %s", request_id, exc)
         if response is None:
             return web.json_response({"error": "Phone stream failed"}, status=502)

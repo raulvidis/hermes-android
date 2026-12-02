@@ -31,8 +31,8 @@ import responses
 
 from tests.support import (
     NON_TABLE_TOOLS,
-    TOOL_CALLS,
     TOOL_CALL_NAMES,
+    TOOL_CALLS,
     add_timeout_error,
     add_transport_error,
     as_json,
@@ -606,7 +606,9 @@ class TestMacro:
             "android_tap",
             "android_type",
         ]
-        assert self.sleeps == [0.5, 0.5]
+        # Finding #11: the delay paces steps, so there is one sleep between
+        # the two steps — not a trailing sleep after the macro is done.
+        assert self.sleeps == [0.5]
 
     def test_stops_when_a_step_reports_success_false(self, tool_mod, bridge):
         rsps, url = bridge
@@ -686,6 +688,38 @@ class TestMacro:
 
         assert result["error"].startswith("Step 0 (android_tap) raised:")
         assert "unexpected keyword argument" in result["error"]
+        assert result["completed"] == 0
+
+    def test_too_many_steps_are_rejected(self, tool_mod):
+        # Finding #11: a malformed or agent-generated macro must not loop
+        # forever — over the cap is one clear error, not 21 tool calls.
+        result = as_json(
+            tool_mod.android_macro(
+                [{"tool": "android_ping", "args": {}} for _ in range(21)]
+            )
+        )
+
+        assert "Too many steps" in result["error"]
+        assert result["completed"] == 0
+
+    def test_a_setup_step_is_rejected(self, tool_mod):
+        # Finding #11: a macro step must not re-pair mid-run.
+        result = as_json(
+            tool_mod.android_macro(
+                [{"tool": "android_setup", "args": {"pairing_code": "ABCDEF"}}]
+            )
+        )
+
+        assert "not allowed inside a macro" in result["error"]
+        assert result["completed"] == 0
+
+    def test_a_nested_macro_step_is_rejected(self, tool_mod):
+        # Finding #11: no recursion — a macro cannot invoke itself.
+        result = as_json(
+            tool_mod.android_macro([{"tool": "android_macro", "args": {"steps": []}}])
+        )
+
+        assert "not allowed inside a macro" in result["error"]
         assert result["completed"] == 0
 
     def test_empty_step_list_succeeds(self, tool_mod):

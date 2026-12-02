@@ -23,7 +23,7 @@ Hermes Agent (this server)  ──HTTP──>  Hermes Bridge app (Android phone)
 
 ## Setup / Connecting a Phone
 
-When the user wants to connect their phone, ask for their **pairing code** — a 6-character code shown in the Hermes Bridge app (e.g. `K7V3NP`).
+When the user wants to connect their phone, ask for their **pairing code** — the code shown in the Hermes Bridge app (12 characters on new installs, e.g. `K7V3NP9XQ2ZA`; older 6-character codes still work).
 
 Then call:
 ```

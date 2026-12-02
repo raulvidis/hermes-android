@@ -233,7 +233,7 @@ class TestRelayLogRedaction:
     def test_the_sensitive_key_list_is_the_one_under_test(self, relay_mod):
         """Pinned so a new PII-bearing field cannot be added to the relay's
         request vocabulary without a matching redaction test."""
-        assert relay_mod._SENSITIVE_BODY_KEYS == frozenset(
+        assert frozenset(
             {
                 "to",
                 "number",
@@ -246,7 +246,7 @@ class TestRelayLogRedaction:
                 "content",
                 "dataUri",
             }
-        )
+        ) == relay_mod._SENSITIVE_BODY_KEYS
 
     def test_non_sensitive_fields_stay_readable(self, relay_mod, captured_command):
         """Redaction that hid everything would make the log useless for the one

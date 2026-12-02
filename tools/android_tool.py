@@ -51,16 +51,21 @@ Tools registered:
 """
 
 import atexit
+import contextlib
+import functools
+import inspect
 import ipaddress
 import json
+import logging
 import os
 import re
 import tempfile
 import time
 import warnings
-import requests
-from typing import Callable, Optional
+from collections.abc import Callable
 from urllib.parse import quote, urlparse
+
+import requests
 
 # ── Config ────────────────────────────────────────────────────────────────────
 #
@@ -73,7 +78,7 @@ from urllib.parse import quote, urlparse
 # by setting ANDROID_BRIDGE_URL to the phone's IP.
 
 
-_ENV_FILE_CACHE: Optional[dict] = None
+_ENV_FILE_CACHE: dict | None = None
 
 
 def _hermes_home() -> str:
@@ -100,19 +105,19 @@ def _env_file_vars() -> dict:
     _ENV_FILE_CACHE = {}
     env_path = os.path.join(_hermes_home(), ".env")
     try:
-        with open(env_path, "r", encoding="utf-8") as fh:
+        with open(env_path, encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 key, _, value = line.partition("=")
                 _ENV_FILE_CACHE[key.strip()] = value.strip().strip('"').strip("'")
-    except Exception:
+    except Exception:  # noqa: BLE001 -- missing/unreadable .env is normal
         pass
     return _ENV_FILE_CACHE
 
 
-def _env(key: str) -> Optional[str]:
+def _env(key: str) -> str | None:
     """os.environ first, then ~/.hermes/.env as a fallback."""
     val = os.getenv(key)
     if val:
@@ -125,7 +130,7 @@ def _bridge_url() -> str:
     return _env("ANDROID_BRIDGE_URL") or "http://localhost:8766"
 
 
-def _bridge_token() -> Optional[str]:
+def _bridge_token() -> str | None:
     return _env("ANDROID_BRIDGE_TOKEN")
 
 
@@ -187,6 +192,8 @@ _LOOPBACK_INSECURE_REQUEST_MESSAGE = (
     r"Unverified HTTPS request is being made to host "
     r"'(localhost|127\.0\.0\.1|::1|\[::1\])'"
 )
+
+
 def _install_loopback_warning_filter() -> None:
     """Install the loopback-only insecure-request filter, once (review F37).
 
@@ -205,7 +212,7 @@ def _install_loopback_warning_filter() -> None:
     """
     try:
         from urllib3.exceptions import InsecureRequestWarning
-    except Exception:
+    except Exception:  # noqa: BLE001 -- urllib3 absent: nothing to filter
         return
     # Idempotent by inspection rather than by a module flag. A flag is wrong the
     # first time anything else replaces `warnings.filters` — which is exactly what
@@ -252,12 +259,10 @@ def _bridge_tls_verify() -> bool:
     if not url.lower().startswith("https://"):
         return True
     host = urlparse(url).hostname
-    if host is None or host.strip("[]").lower() not in _LOOPBACK_HOSTS:
-        return True
     # The warning this decision provokes is silenced by one narrow, message-pinned
     # filter covering exactly these hosts — never for the whole category, and never
     # per call (reviews F33, F37).
-    return False
+    return host is None or host.strip("[]").lower() not in _LOOPBACK_HOSTS
 
 
 def _relay_tls_enabled() -> bool:
@@ -318,7 +323,7 @@ def _register_media_temp(path: str) -> str:
             _media_temp_atexit_registered = True
         _media_temp_files.add(path)
         _sweep_stale_media_temps()
-    except Exception:
+    except Exception:  # noqa: BLE001 -- best-effort registry: never fail a tool call
         pass
     return path
 
@@ -326,10 +331,8 @@ def _register_media_temp(path: str) -> str:
 def _delete_media_temp_files() -> None:
     """Remove every MEDIA temp file this process created."""
     for path in list(_media_temp_files):
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(path)
-        except OSError:
-            pass
     _media_temp_files.clear()
 
 
@@ -391,18 +394,35 @@ def _sweep_stale_media_temps(max_age_seconds: int = _MEDIA_TEMP_MAX_AGE_SECONDS)
             pass
 
 
+# ── Ping cache (finding #50) ────────────────────────────────────────────────
+# _check_requirements is registered as check_fn for every tool; without a
+# cache a registry sweep fires dozens of HTTP round-trips (or 2s timeouts
+# when the phone is absent). Cache the last result for a few seconds
+# in-process.
+_PING_CACHE_TTL = 5.0
+_ping_cache: dict = {"at": 0.0, "result": False}
+
+
 def _check_requirements() -> bool:
     """Returns True if the relay is running and a phone is connected."""
+    now = time.monotonic()
+    if now - _ping_cache["at"] < _PING_CACHE_TTL:
+        return _ping_cache["result"]
     try:
         r = _bridge_request("get", f"{_bridge_url()}/ping", timeout=2)
         if r.status_code == 200:
             data = r.json()
-            return data.get("phone_connected", False) or data.get(
-                "accessibilityService", False
+            result = bool(
+                data.get("phone_connected", False)
+                or data.get("accessibilityService", False)
             )
-        return False
-    except Exception:
-        return False
+        else:
+            result = False
+    except Exception:  # noqa: BLE001 -- absence is the normal offline case
+        result = False
+    _ping_cache["at"] = now
+    _ping_cache["result"] = result
+    return result
 
 
 def _extract_response(r: requests.Response) -> dict:
@@ -469,6 +489,60 @@ def _safe_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {reason}"
 
 
+logger = logging.getLogger(__name__)
+
+
+def _tool(fn):
+    """Wrap a tool impl: log the traceback, return the error envelope.
+
+    Finding #38 — replaces ~40 copies of `except Exception: return
+    {"error": str(e)}` that swallowed tracebacks and made transport errors
+    indistinguishable from phone errors. The output shape is unchanged
+    (`{"error": ...}` — pinned by the PII-wording tests), only now every
+    failure also leaves a server-side trace.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:
+            logger.exception("android tool %s failed", fn.__name__)
+            return json.dumps({"error": _safe_error(e)})
+
+    return wrapper
+
+
+def _reject_unknown_kwargs(kwargs: dict, fn_name: str) -> None:
+    """Finding #59: misspelled agent arguments must error, not vanish."""
+    if kwargs:
+        unexpected = sorted(kwargs)
+        raise TypeError(
+            f"{fn_name}() got unexpected keyword argument(s): {', '.join(unexpected)}"
+        )
+
+
+def _call_handler(fn_name: str, fn, args, kw):
+    """Strict macro/registry dispatch (finding #59).
+
+    Unknown keyword args are rejected instead of swallowed, and args must
+    be a dict — a misspelled agent argument raises instead of silently
+    calling the tool with defaults. The signature check runs here, outside
+    the tool's @_tool wrapper: a binding TypeError used to fire before the
+    handler body's try/except, and the macro reports a raise differently
+    from a returned error.
+    """
+    _reject_unknown_kwargs(kw, fn_name)
+    if not isinstance(args, dict):
+        raise TypeError(f"{fn_name}() args must be a dict, got {type(args).__name__}")
+    params = inspect.signature(fn).parameters
+    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        _reject_unknown_kwargs(
+            {k: True for k in args if k not in params}, fn_name
+        )
+    return fn(**args)
+
+
 def _post(path: str, payload: dict) -> dict:
     r = _bridge_request("post", f"{_bridge_url()}{path}", json=payload)
     return _extract_response(r)
@@ -486,6 +560,7 @@ def android_ping() -> str:
     try:
         data = _get("/ping")
     except Exception as e:
+        logger.exception("android tool android_ping failed")
         return json.dumps({"status": "error", "message": _safe_error(e)})
     # A 200 whose body is not JSON comes back from _extract_response as
     # {"error": <raw text>} — a proxy error page, not a healthy bridge. The
@@ -498,6 +573,7 @@ def android_ping() -> str:
     return json.dumps({"status": "ok", "bridge": data})
 
 
+@_tool
 def android_read_screen(include_bounds: bool = False, include_system_ui: bool = False) -> str:
     """
     Returns the accessibility tree of the current screen as JSON.
@@ -508,75 +584,65 @@ def android_read_screen(include_bounds: bool = False, include_system_ui: bool = 
     efficiency. Set include_system_ui=True to include it. For navigation, prefer
     android_press_key("back"|"home"|"recents") — it does not need nav-bar nodes.
     """
-    try:
-        data = _get(
-            f"/screen?bounds={str(include_bounds).lower()}"
-            f"&system_ui={str(include_system_ui).lower()}"
-        )
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _get(
+        f"/screen?bounds={str(include_bounds).lower()}"
+        f"&system_ui={str(include_system_ui).lower()}"
+    )
+    return json.dumps(data)
 
 
+@_tool
 def android_tap(
-    x: Optional[int] = None, y: Optional[int] = None, node_id: Optional[str] = None
+    x: int | None = None, y: int | None = None, node_id: str | None = None
 ) -> str:
     """
     Tap at screen coordinates (x, y) or by accessibility node_id.
     Prefer node_id when available — it's more reliable than coordinates.
     """
-    try:
-        payload = {}
-        if node_id:
-            payload["nodeId"] = node_id
-        elif x is not None and y is not None:
-            payload["x"] = x
-            payload["y"] = y
-        else:
-            return json.dumps({"error": "Provide either (x, y) or node_id"})
-        data = _post("/tap", payload)
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    payload = {}
+    if node_id:
+        payload["nodeId"] = node_id
+    elif x is not None and y is not None:
+        payload["x"] = x
+        payload["y"] = y
+    else:
+        return json.dumps({"error": "Provide either (x, y) or node_id"})
+    data = _post("/tap", payload)
+    return json.dumps(data)
 
 
+@_tool
 def android_tap_text(text: str, exact: bool = False) -> str:
     """
     Tap the first element whose visible text matches `text`.
     exact=False uses contains matching. exact=True requires full match.
     Useful when you can see text on screen but don't have node IDs.
     """
-    try:
-        data = _post("/tap_text", {"text": text, "exact": exact})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/tap_text", {"text": text, "exact": exact})
+    return json.dumps(data)
 
 
+@_tool
 def android_type(text: str, clear_first: bool = False) -> str:
     """
     Type text into the currently focused input field.
     Set clear_first=True to clear existing content before typing.
     """
-    try:
-        data = _post("/type", {"text": text, "clearFirst": clear_first})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/type", {"text": text, "clearFirst": clear_first})
+    return json.dumps(data)
 
 
+@_tool
 def android_swipe(direction: str, distance: str = "medium") -> str:
     """
     Swipe in direction: up, down, left, right.
     distance: short, medium, long
     """
-    try:
-        data = _post("/swipe", {"direction": direction, "distance": distance})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/swipe", {"direction": direction, "distance": distance})
+    return json.dumps(data)
 
 
+@_tool
 def android_open_app(package: str) -> str:
     """
     Launch an app by its package name.
@@ -588,13 +654,11 @@ def android_open_app(package: str) -> str:
       com.android.chrome - Chrome
       com.google.android.gm - Gmail
     """
-    try:
-        data = _post("/open_app", {"package": package})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/open_app", {"package": package})
+    return json.dumps(data)
 
 
+@_tool
 def android_press_key(key: str) -> str:
     """
     Press a key. Supported keys:
@@ -602,126 +666,110 @@ def android_press_key(key: str) -> str:
       quick_settings, lock_screen, take_screenshot, wake
     (wake = turn the screen on; power = long-press power menu)
     """
-    try:
-        data = _post("/press_key", {"key": key})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/press_key", {"key": key})
+    return json.dumps(data)
 
 
+@_tool
 def android_screenshot() -> str:
     """
     Capture a screenshot of the Android screen.
     Saves to a temp file and returns the path.
     The gateway will auto-send the image to the user via MEDIA: tag.
     """
-    try:
-        import base64
-        import tempfile
+    import base64
+    import tempfile
 
-        data = _get("/screenshot")
-        if "error" in data:
-            return json.dumps(data)
+    data = _get("/screenshot")
+    if "error" in data:
+        return json.dumps(data)
 
-        # Extract base64 image from the nested result
-        result = data.get("data", data)
-        img_b64 = result.get("image", "")
-        if not img_b64:
-            return json.dumps({"error": "No image data returned"})
+    # Extract base64 image from the nested result
+    result = data.get("data", data)
+    img_b64 = result.get("image", "")
+    if not img_b64:
+        return json.dumps({"error": "No image data returned"})
 
-        # Save to temp file
-        img_bytes = base64.b64decode(img_b64)
-        tmp = tempfile.NamedTemporaryFile(
-            suffix=".jpg", prefix="android_screenshot_", delete=False
-        )
-        tmp.write(img_bytes)
-        tmp.close()
+    # Save to temp file
+    img_bytes = base64.b64decode(img_b64)
+    tmp = tempfile.NamedTemporaryFile(  # noqa: SIM115 -- handle must outlive the call
+        suffix=".jpg", prefix="android_screenshot_", delete=False
+    )
+    tmp.write(img_bytes)
+    tmp.close()
 
-        w = result.get("width", "?")
-        h = result.get("height", "?")
+    w = result.get("width", "?")
+    h = result.get("height", "?")
 
-        return f"Screenshot captured ({w}x{h})\nMEDIA:{_register_media_temp(tmp.name)}"
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    return f"Screenshot captured ({w}x{h})\nMEDIA:{_register_media_temp(tmp.name)}"
 
 
-def android_scroll(direction: str, node_id: Optional[str] = None) -> str:
+@_tool
+def android_scroll(direction: str, node_id: str | None = None) -> str:
     """
     Scroll within a scrollable element or the whole screen.
     direction: up, down, left, right
     """
-    try:
-        payload = {"direction": direction}
-        if node_id:
-            payload["nodeId"] = node_id
-        data = _post("/scroll", payload)
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    payload = {"direction": direction}
+    if node_id:
+        payload["nodeId"] = node_id
+    data = _post("/scroll", payload)
+    return json.dumps(data)
 
 
+@_tool
 def android_wait(
-    text: str = None, class_name: str = None, timeout_ms: int = 5000
+    text: str | None = None, class_name: str | None = None, timeout_ms: int = 5000
 ) -> str:
     """
     Wait for an element to appear on screen.
     Polls every 500ms up to timeout_ms.
     Returns the matching node if found, error if timeout.
     """
-    try:
-        payload = {"timeoutMs": timeout_ms}
-        if text:
-            payload["text"] = text
-        if class_name:
-            payload["className"] = class_name
-        data = _post("/wait", payload)
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    payload = {"timeoutMs": timeout_ms}
+    if text:
+        payload["text"] = text
+    if class_name:
+        payload["className"] = class_name
+    data = _post("/wait", payload)
+    return json.dumps(data)
 
 
+@_tool
 def android_get_apps() -> str:
     """List all installed apps with their package names and labels."""
-    try:
-        data = _get("/apps")
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _get("/apps")
+    return json.dumps(data)
 
 
+@_tool
 def android_current_app() -> str:
     """Get the package name and activity of the current foreground app."""
-    try:
-        data = _get("/current_app")
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _get("/current_app")
+    return json.dumps(data)
 
 
+@_tool
 def android_clipboard_read() -> str:
     """
     Read the current text content of the Android device clipboard.
     Returns the clipboard text or empty string if clipboard is empty.
     """
-    try:
-        data = _get("/clipboard")
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _get("/clipboard")
+    return json.dumps(data)
 
 
+@_tool
 def android_clipboard_write(text: str) -> str:
     """
     Write text to the Android device clipboard.
     Useful for pasting into input fields or sharing text between apps.
     """
-    try:
-        data = _post("/clipboard", {"text": text})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/clipboard", {"text": text})
+    return json.dumps(data)
 
 
+@_tool
 def android_notifications(limit: int = 50, since: int = 0, include_removed: bool = False) -> str:
     """
     Read recent notifications from the Android device.
@@ -730,39 +778,35 @@ def android_notifications(limit: int = 50, since: int = 0, include_removed: bool
     Use since (unix ms) to get only notifications after a given time.
     Dismissed notifications are excluded unless include_removed=true.
     """
-    try:
-        removed_param = "&include_removed=true" if include_removed else ""
-        data = _get(f"/notifications?limit={limit}&since={since}{removed_param}")
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    removed_param = "&include_removed=true" if include_removed else ""
+    data = _get(f"/notifications?limit={limit}&since={since}{removed_param}")
+    return json.dumps(data)
 
 
+@_tool
 def android_long_press(
-    x: Optional[int] = None,
-    y: Optional[int] = None,
-    node_id: Optional[str] = None,
+    x: int | None = None,
+    y: int | None = None,
+    node_id: str | None = None,
     duration: int = 500,
 ) -> str:
     """
     Perform a long press at coordinates (x, y) or on a node by node_id.
     Default duration is 500ms. Useful for context menus, widget moving, text selection.
     """
-    try:
-        payload = {"duration": duration}
-        if node_id:
-            payload["nodeId"] = node_id
-        elif x is not None and y is not None:
-            payload["x"] = x
-            payload["y"] = y
-        else:
-            return json.dumps({"error": "Provide either (x, y) or node_id"})
-        data = _post("/long_press", payload)
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    payload = {"duration": duration}
+    if node_id:
+        payload["nodeId"] = node_id
+    elif x is not None and y is not None:
+        payload["x"] = x
+        payload["y"] = y
+    else:
+        return json.dumps({"error": "Provide either (x, y) or node_id"})
+    data = _post("/long_press", payload)
+    return json.dumps(data)
 
 
+@_tool
 def android_drag(
     start_x: int, start_y: int, end_x: int, end_y: int, duration: int = 500
 ) -> str:
@@ -770,54 +814,80 @@ def android_drag(
     Drag from (start_x, start_y) to (end_x, end_y).
     Useful for rearranging apps, pulling notification shade, map pin dragging.
     """
-    try:
-        data = _post(
-            "/drag",
-            {
-                "startX": start_x,
-                "startY": start_y,
-                "endX": end_x,
-                "endY": end_y,
-                "duration": duration,
-            },
-        )
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post(
+        "/drag",
+        {
+            "startX": start_x,
+            "startY": start_y,
+            "endX": end_x,
+            "endY": end_y,
+            "duration": duration,
+        },
+    )
+    return json.dumps(data)
 
 
+@_tool
 def android_describe_node(node_id: str) -> str:
     """
     Get detailed properties of a specific UI node by its node_id.
     Returns all properties including checked state, hint text, bounds, child count, etc.
     """
-    try:
-        data = _post("/describe_node", {"nodeId": node_id})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/describe_node", {"nodeId": node_id})
+    return json.dumps(data)
 
 
+@_tool
 def android_screen_hash() -> str:
     """
     Get a hash of the current screen content. Lightweight alternative to
     android_read_screen for detecting screen changes. Use in polling loops
     to avoid transferring the full accessibility tree repeatedly.
     """
-    try:
-        data = _get("/screen_hash")
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _get("/screen_hash")
+    return json.dumps(data)
 
 
-def android_macro(steps: list, name: str = "unnamed") -> str:
+# Finding #11: macro guardrails. A malformed or agent-generated macro must
+# not loop forever, re-pair mid-run, or park the gateway on a fixed sleep.
+_MACRO_MAX_STEPS = 20
+_MACRO_FORBIDDEN_STEPS = frozenset({"android_macro", "android_setup"})
+_MACRO_TIMEOUT_MS = 5 * 60 * 1000
+_MACRO_DEFAULT_STEP_DELAY_MS = 500
+
+
+def android_macro(
+    steps: list,
+    name: str = "unnamed",
+    step_delay_ms: int = _MACRO_DEFAULT_STEP_DELAY_MS,
+    macro_timeout_ms: int = _MACRO_TIMEOUT_MS,
+    max_steps: int = _MACRO_MAX_STEPS,
+) -> str:
     """
     Execute a sequence of android tool calls in order.
     Each step is a dict with 'tool' (tool name) and 'args' (dict of arguments).
     Stops on first failure. Use for automating repeated workflows.
+
+    Guardrails: at most max_steps steps (default 20); steps naming
+    android_macro/android_setup are rejected (no recursion or mid-run
+    re-pairing); total wall-clock budget macro_timeout_ms; step_delay_ms
+    between steps is configurable.
     """
     import time as _time
+
+    if isinstance(steps, (list, tuple)) and len(steps) > max_steps:
+        return json.dumps(
+            {
+                "error": (
+                    f"Too many steps ({len(steps)} > max {max_steps}); "
+                    "split the workflow"
+                ),
+                "completed": 0,
+                "results": [],
+            }
+        )
+    started = _time.monotonic()
+    timeout_s = max(0, macro_timeout_ms) / 1000.0
 
     # `steps` is model-authored JSON, so it can arrive as anything at all.
     # enumerate(None) raises TypeError out here where no per-step handling can
@@ -864,6 +934,24 @@ def android_macro(steps: list, name: str = "unnamed") -> str:
                 }
             )
 
+        if tool_name in _MACRO_FORBIDDEN_STEPS:
+            return json.dumps(
+                {
+                    "error": f"Step {i} ({tool_name}) is not allowed inside a macro",
+                    "completed": i,
+                    "results": results,
+                }
+            )
+
+        if _time.monotonic() - started > timeout_s:
+            return json.dumps(
+                {
+                    "error": f"Macro timed out after {macro_timeout_ms}ms at step {i}",
+                    "completed": i,
+                    "results": results,
+                }
+            )
+
         handler = _HANDLERS.get(tool_name)
         if handler is None:
             return json.dumps(
@@ -896,6 +984,7 @@ def android_macro(steps: list, name: str = "unnamed") -> str:
                     }
                 )
         except Exception as e:
+            logger.exception("android_macro step %d (%s) failed", i, tool_name)
             return json.dumps(
                 {
                     "error": f"Step {i} ({tool_name}) raised: {_safe_error(e)}",
@@ -904,25 +993,25 @@ def android_macro(steps: list, name: str = "unnamed") -> str:
                 }
             )
 
-        _time.sleep(0.5)
+        if step_delay_ms > 0 and i < len(steps) - 1:
+            _time.sleep(step_delay_ms / 1000.0)
 
     return json.dumps(
         {"success": True, "name": name, "completed": len(steps), "results": results}
     )
 
 
+@_tool
 def android_location() -> str:
     """
     Get the phone's current GPS location (latitude, longitude, accuracy).
     Requires location services to be enabled on the phone.
     """
-    try:
-        data = _get("/location")
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _get("/location")
+    return json.dumps(data)
 
 
+@_tool
 def android_send_sms(to: str, body: str) -> str:
     """
     Send an SMS message directly without navigating the UI.
@@ -940,47 +1029,39 @@ def android_send_sms(to: str, body: str) -> str:
     "queued_unconfirmed": the recipient already has something, and a retry delivers
     it twice. Only "failed" is safe to retry.
     """
-    try:
-        data = _post("/send_sms", {"to": to, "body": body})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/send_sms", {"to": to, "body": body})
+    return json.dumps(data)
 
 
+@_tool
 def android_call(number: str) -> str:
     """
     Initiate a phone call directly. Requires CALL_PHONE permission.
     The call UI will open on the phone.
     Destructive action — confirm the number with the user first.
     """
-    try:
-        data = _post("/call", {"number": number})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/call", {"number": number})
+    return json.dumps(data)
 
 
+@_tool
 def android_speak(text: str, flush: bool = False) -> str:
     """
     Speak text aloud through the phone's speaker using text-to-speech.
     Use flush=True to interrupt current speech and speak immediately.
     """
-    try:
-        data = _post("/speak", {"text": text, "queue": 0 if flush else 1})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/speak", {"text": text, "queue": 0 if flush else 1})
+    return json.dumps(data)
 
 
+@_tool
 def android_speak_stop() -> str:
     """Stop any ongoing text-to-speech on the phone."""
-    try:
-        data = _post("/stop_speaking", {})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/stop_speaking", {})
+    return json.dumps(data)
 
 
+@_tool
 def android_events(limit: int = 50, since: int = 0) -> str:
     """
     Read recent accessibility events from the phone in real-time.
@@ -992,79 +1073,66 @@ def android_events(limit: int = 50, since: int = 0) -> str:
     this returns an empty list with "streaming": false. Password fields are
     redacted on the device before they are ever stored.
     """
-    try:
-        data = _get(f"/events?limit={limit}&since={since}")
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _get(f"/events?limit={limit}&since={since}")
+    return json.dumps(data)
 
 
+@_tool
 def android_event_stream(enabled: bool = True) -> str:
     """
     Enable or disable real-time accessibility event streaming.
     When enabled, events are captured and stored for retrieval via android_events.
     Disable to stop capturing and clear the event buffer.
     """
-    try:
-        data = _post("/events/stream", {"enabled": enabled})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/events/stream", {"enabled": enabled})
+    return json.dumps(data)
 
 
+@_tool
 def android_screen_record(duration_ms: int = 5000) -> str:
     """
     Record a short video clip of the Android screen (default 5 seconds).
     Requires MediaProjection permission (granted via prompt on first use).
     Returns base64-encoded MP4 video. Save to file for playback.
     """
-    try:
-        import base64
-        import tempfile
+    import base64
+    import tempfile
 
-        data = _post("/screen_record", {"durationMs": duration_ms})
-        if isinstance(data, dict) and data.get("success") and "data" in data:
-            video_data = data["data"]
-            video_b64 = video_data.get("video", "")
-            if video_b64:
-                video_bytes = base64.b64decode(video_b64)
-                tmp = tempfile.NamedTemporaryFile(
-                    suffix=".mp4", prefix="android_record_", delete=False
-                )
-                tmp.write(video_bytes)
-                tmp.close()
-                w = video_data.get("width", "?")
-                h = video_data.get("height", "?")
-                return f"Screen recorded ({w}x{h}, {duration_ms}ms)\nMEDIA:{_register_media_temp(tmp.name)}"
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/screen_record", {"durationMs": duration_ms})
+    if isinstance(data, dict) and data.get("success") and "data" in data:
+        video_data = data["data"]
+        video_b64 = video_data.get("video", "")
+        if video_b64:
+            video_bytes = base64.b64decode(video_b64)
+            tmp = tempfile.NamedTemporaryFile(  # noqa: SIM115 -- handle must outlive the call
+                suffix=".mp4", prefix="android_record_", delete=False
+            )
+            tmp.write(video_bytes)
+            tmp.close()
+            w = video_data.get("width", "?")
+            h = video_data.get("height", "?")
+            return f"Screen recorded ({w}x{h}, {duration_ms}ms)\nMEDIA:{_register_media_temp(tmp.name)}"
+    return json.dumps(data)
 
 
+@_tool
 def android_mic_record(duration: int = 0) -> str:
     """Start PCM16/WAV recording; duration=0 records until stopped (30-minute cap)."""
     if isinstance(duration, bool) or not isinstance(duration, int) or duration < 0 or duration > 1800:
         return json.dumps({"error": "duration must be between 0 and 1800 seconds"})
-    try:
-        return json.dumps(_post("/mic_start", {"duration": duration}))
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    return json.dumps(_post("/mic_start", {"duration": duration}))
 
 
+@_tool
 def android_mic_stop() -> str:
     """Stop the active microphone recording and finalize its WAV file."""
-    try:
-        return json.dumps(_post("/mic_stop", {}))
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    return json.dumps(_post("/mic_stop", {}))
 
 
+@_tool
 def android_mic_status() -> str:
     """Return recorder phase plus metadata for the latest completed WAV."""
-    try:
-        return json.dumps(_get("/mic_status"))
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    return json.dumps(_get("/mic_status"))
 
 
 def android_mic_fetch(remote_path: str = "") -> str:
@@ -1118,114 +1186,105 @@ def android_mic_fetch(remote_path: str = "") -> str:
                     output.write(chunk)
 
         if expected_size is not None and written != expected_size:
-            raise IOError("Microphone recording download was incomplete")
+            raise OSError("Microphone recording download was incomplete")
         if len(prefix) < 12 or prefix[:4] != b"RIFF" or prefix[8:12] != b"WAVE":
-            raise IOError("Downloaded microphone recording is not a WAV file")
+            raise OSError("Downloaded microphone recording is not a WAV file")
         return f"Microphone recording fetched ({written} bytes)\nMEDIA:{_register_media_temp(temp_path)}"
     except requests.exceptions.RequestException:
         # requests exception text embeds the bridge host:port; tool responses
         # must not expose device connection details (AGENTS.md convention).
         if temp_path:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(temp_path)
-            except OSError:
-                pass
         return json.dumps({"error": "Could not download microphone recording from the bridge"})
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 -- boundary: cleanup then safe message
         if temp_path:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(temp_path)
-            except OSError:
-                pass
         return json.dumps({"error": _safe_error(e)})
 
 
+@_tool
 def android_read_widgets() -> str:
     """
     Read home screen widgets (weather, calendar, tasks, etc.) without
     opening apps. Goes to home screen first, then reads widget content.
     """
-    try:
-        data = _get("/widgets")
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _get("/widgets")
+    return json.dumps(data)
 
 
+@_tool
 def android_find_nodes(
-    text: str = None, class_name: str = None, clickable: bool = None, limit: int = 20
+    text: str | None = None,
+    class_name: str | None = None,
+    clickable: bool | None = None,
+    limit: int = 20,
 ) -> str:
     """
     Search the current screen for nodes matching criteria.
     Returns matching nodes without dumping the full accessibility tree.
     Faster than android_read_screen when looking for specific elements.
     """
-    try:
-        payload = {"limit": limit}
-        if text:
-            payload["text"] = text
-        if class_name:
-            payload["className"] = class_name
-        if clickable is not None:
-            payload["clickable"] = clickable
-        data = _post("/find_nodes", payload)
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    payload = {"limit": limit}
+    if text:
+        payload["text"] = text
+    if class_name:
+        payload["className"] = class_name
+    if clickable is not None:
+        payload["clickable"] = clickable
+    data = _post("/find_nodes", payload)
+    return json.dumps(data)
 
 
+@_tool
 def android_diff_screen(previous_hash: str) -> str:
     """
     Compare the current screen state against a previous hash.
     Returns whether the screen changed and the new hash.
     Use with android_screen_hash() for efficient change detection.
     """
-    try:
-        data = _post("/diff_screen", {"previousHash": previous_hash})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/diff_screen", {"previousHash": previous_hash})
+    return json.dumps(data)
 
 
+@_tool
 def android_pinch(x: int, y: int, scale: float = 1.5, duration: int = 300) -> str:
     """
     Perform a pinch gesture at coordinates (x, y).
     scale > 1.0 zooms in, scale < 1.0 zooms out.
     Useful for maps and photo galleries.
     """
-    try:
-        data = _post("/pinch", {"x": x, "y": y, "scale": scale, "duration": duration})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/pinch", {"x": x, "y": y, "scale": scale, "duration": duration})
+    return json.dumps(data)
 
 
+@_tool
 def android_media(action: str) -> str:
     """
     Control media playback on the phone. More reliable than tapping media app UI.
     Actions: play, pause, toggle (play/pause), next, previous.
     """
-    try:
-        data = _post("/media", {"action": action})
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _post("/media", {"action": action})
+    return json.dumps(data)
 
 
+@_tool
 def android_search_contacts(query: str, limit: int = 20) -> str:
     """
     Search the phone's contacts by name. Returns name and phone numbers.
     Useful for finding numbers to call or send SMS to.
     """
-    try:
-        data = _get(f"/contacts?query={quote(query)}&limit={limit}")
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    data = _get(f"/contacts?query={quote(query)}&limit={limit}")
+    return json.dumps(data)
 
 
+@_tool
 def android_send_intent(
-    action: str, data_uri: str = None, extras: dict = None, package: str = None
+    action: str,
+    data_uri: str | None = None,
+    extras: dict | None = None,
+    package: str | None = None,
 ) -> str:
     """
     Send an Android intent to start an activity. Opens up deep linking and
@@ -1241,37 +1300,41 @@ def android_send_intent(
 
     Example: android_send_intent("android.intent.action.VIEW", "https://example.com")
     """
-    try:
-        payload = {"action": action}
-        if data_uri:
-            payload["dataUri"] = data_uri
-        if extras:
-            payload["extras"] = extras
-        if package:
-            payload["packageOverride"] = package
-        data = _post("/intent", payload)
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    payload = {"action": action}
+    if data_uri:
+        payload["dataUri"] = data_uri
+    if extras:
+        payload["extras"] = extras
+    if package:
+        payload["packageOverride"] = package
+    data = _post("/intent", payload)
+    return json.dumps(data)
 
 
-def android_broadcast(action: str, extras: dict = None) -> str:
+@_tool
+def android_broadcast(action: str, extras: dict | None = None) -> str:
     """
     Send an Android broadcast intent. Useful for triggering system events
     or app-specific receivers.
     """
-    try:
-        payload = {"action": action}
-        if extras:
-            payload["extras"] = extras
-        data = _post("/broadcast", payload)
-        return json.dumps(data)
-    except Exception as e:
-        return json.dumps({"error": _safe_error(e)})
+    payload = {"action": action}
+    if extras:
+        payload["extras"] = extras
+    data = _post("/broadcast", payload)
+    return json.dumps(data)
+
+
+# Finding #10: cache the detection in-process. A gateway lives for days and
+# the public IP rarely changes; every android_setup must not cost up to 9 s
+# of third-party calls again.
+_public_ip_cache: str | None = None
 
 
 def _get_public_ip() -> str:
     """Detect this server's public IP address."""
+    global _public_ip_cache
+    if _public_ip_cache is not None:
+        return _public_ip_cache
     for service in [
         "https://api.ipify.org",
         "https://ifconfig.me/ip",
@@ -1280,15 +1343,16 @@ def _get_public_ip() -> str:
         try:
             r = requests.get(service, timeout=3)
             if r.status_code == 200:
-                return r.text.strip()
-        except Exception:
+                _public_ip_cache = r.text.strip()
+                return _public_ip_cache
+        except Exception:  # noqa: BLE001 -- try the next echo service
             continue
     # Fallback: hostname
     import socket
 
     try:
         return socket.gethostbyname(socket.gethostname())
-    except Exception:
+    except Exception:  # noqa: BLE001 -- unresolvable name gets a placeholder
         return "<your-server-ip>"
 
 
@@ -1332,7 +1396,7 @@ def _relay_public_host(fallback: Callable[[], str]) -> str:
     return _env("ANDROID_RELAY_PUBLIC_HOST") or fallback()
 
 
-def _relay_address_note(tls: bool, host: str) -> Optional[str]:
+def _relay_address_note(tls: bool, host: str) -> str | None:
     """The warning that goes with a TLS address that is still an IP, or None.
 
     Keyed on the address, not on which variable produced it (review F39): an
@@ -1343,6 +1407,27 @@ def _relay_address_note(tls: bool, host: str) -> Optional[str]:
     if not tls or not _host_is_an_ip_literal(host):
         return None
     return _RELAY_TLS_HOST_NOTE
+
+
+def _relay_bind_note(public_host: str) -> str | None:
+    """The localhost-bind warning (finding #5), or None.
+
+    The relay binds `ANDROID_RELAY_HOST` (default localhost) but setup tells
+    the user to connect the phone to the *public* host. A localhost-bound
+    relay is unreachable at that address without a proxy or port-forward —
+    say so instead of letting first-run remote setup fail as documented.
+    """
+    bind_host = (_env("ANDROID_RELAY_HOST") or "localhost").strip().lower()
+    public = public_host.strip().lower()
+    loopback = {"localhost", "127.0.0.1", "::1", "[::1]"}
+    if bind_host in loopback and public not in loopback:
+        return (
+            "The relay binds localhost-only, so the phone cannot reach "
+            f"{public_host} directly: use a proxy/port-forward, or set "
+            "ANDROID_RELAY_HOST to a reachable interface (with TLS via "
+            "ANDROID_RELAY_CERT/ANDROID_RELAY_KEY for non-localhost)."
+        )
+    return None
 
 
 def _relay_server_address(host: str, port: int, tls: bool) -> str:
@@ -1414,10 +1499,13 @@ def android_setup(pairing_code: str) -> str:
 
             env_path = Path(_hermes_home()) / ".env"
             env_path.parent.mkdir(parents=True, exist_ok=True)
-            _update_env_file(env_path, "ANDROID_BRIDGE_URL", relay_url)
-            _update_env_file(env_path, "ANDROID_BRIDGE_TOKEN", pairing_code)
+            values = {
+                "ANDROID_BRIDGE_URL": relay_url,
+                "ANDROID_BRIDGE_TOKEN": pairing_code,
+            }
             if not port_already_set:
-                _update_env_file(env_path, "ANDROID_RELAY_PORT", str(port))
+                values["ANDROID_RELAY_PORT"] = str(port)
+            _update_env_values(env_path, values)
 
         # Update current process env
         os.environ["ANDROID_BRIDGE_URL"] = relay_url
@@ -1426,9 +1514,9 @@ def android_setup(pairing_code: str) -> str:
         # Start the relay server
         try:
             from tools.android_relay import (
-                start_relay,
                 is_phone_connected,
                 set_pairing_code,
+                start_relay,
             )
 
             # AUTH-1: start_relay() is a no-op while a relay thread is alive, so a
@@ -1443,6 +1531,10 @@ def android_setup(pairing_code: str) -> str:
 
             server_address = _relay_server_address(public_host, port, tls)
             address_note = _relay_address_note(tls, public_host)
+            # Finding #5: a localhost-bound relay is unreachable at a
+            # public address. This goes to the human instructions only —
+            # server_address_note stays the TLS key its tests pin.
+            bind_note = _relay_bind_note(public_host)
 
             if phone_connected:
                 payload = {
@@ -1452,14 +1544,20 @@ def android_setup(pairing_code: str) -> str:
                     "server_address": server_address,
                 }
             else:
+                # Finding #39: the code was just read from the app by the
+                # user — echoing it back bounces the credential through the
+                # agent transcript. Point at the app instead.
                 instructions = (
-                    f"Open the Hermes Bridge app on your phone and enter:\n"
+                    "Open the Hermes Bridge app on your phone and enter:\n"
                     f"  Server: {server_address}\n"
-                    f"  Pairing code: {pairing_code}\n"
-                    f"Then tap Connect."
+                    "  Pairing code: the code shown in the Hermes Bridge app\n"
+                    "Then tap Connect."
                 )
-                if address_note:
-                    instructions = f"{instructions}\nNote: {address_note}"
+                notes = " ".join(
+                    note for note in (address_note, bind_note) if note
+                )
+                if notes:
+                    instructions = f"{instructions}\nNote: {notes}"
                 payload = {
                     "status": "ok",
                     "message": "Relay is running. Now tell the user to connect their phone.",
@@ -1479,6 +1577,7 @@ def android_setup(pairing_code: str) -> str:
             )
 
     except Exception as e:
+        logger.exception("android tool android_setup failed")
         return json.dumps({"status": "error", "message": _safe_error(e)})
 
 
@@ -1492,7 +1591,7 @@ _PAIRING_CODE_RE = re.compile(r"[A-HJ-NP-Z2-9]{6,32}")
 _ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-def _pairing_code_error(pairing_code) -> Optional[str]:
+def _pairing_code_error(pairing_code) -> str | None:
     """Return why *pairing_code* is unusable, or None when it is.
 
     Never echoes the value: it is a credential that grants full device control.
@@ -1521,25 +1620,39 @@ def _update_env_file(env_path, key: str, value: str):
         than write-then-chmod, so the token is never world-readable in a window
         and a pre-existing loose file mode is not inherited.
     """
-    if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
-        raise ValueError("invalid .env key")
-    text = "" if value is None else str(value)
-    if "\n" in text or "\r" in text:
-        raise ValueError(f"refusing to write a multi-line value for {key}")
+    # Finding #40: read once, apply all keys, write atomically. Three
+    # sequential read-modify-writes could interleave with a concurrent setup
+    # and crash mid-write leaving URL/token/port inconsistent.
+    _update_env_values(env_path, {key: value})
+
+
+def _update_env_values(env_path, values: dict) -> None:
+    """Apply all of *values* to the .env file in one atomic write."""
+    texts = {}
+    for key, value in values.items():
+        if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
+            raise ValueError("invalid .env key")
+        text = "" if value is None else str(value)
+        if "\n" in text or "\r" in text:
+            raise ValueError(f"refusing to write a multi-line value for {key}")
+        texts[key] = text
 
     lines = []
     if env_path.exists():
         lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines(True)
-    found = False
+    remaining = dict(texts)
     for i, line in enumerate(lines):
-        if line.strip().startswith(f"{key}="):
-            lines[i] = f"{key}={text}\n"
-            found = True
-            break
-    if not found:
+        stripped = line.strip()
+        for key, text in list(remaining.items()):
+            if stripped.startswith(f"{key}="):
+                lines[i] = f"{key}={text}\n"
+                del remaining[key]
+                break
+    if remaining:
         if lines and not lines[-1].endswith("\n"):
             lines[-1] += "\n"
-        lines.append(f"{key}={text}\n")
+        for key, text in remaining.items():
+            lines.append(f"{key}={text}\n")
 
     fd, tmp_name = tempfile.mkstemp(
         dir=str(env_path.parent), prefix=f".{env_path.name}.", suffix=".tmp"
@@ -1552,9 +1665,8 @@ def _update_env_file(env_path, key: str, value: str):
         os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, env_path)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp_name)
-        except OSError:
             pass
         raise
 
@@ -1756,7 +1868,7 @@ _SCHEMAS = {
             "properties": {
                 "pairing_code": {
                     "type": "string",
-                    "description": "6-character pairing code shown in the Hermes Bridge app on the phone (A-Z without I/O, and 2-9)",
+                    "description": "Pairing code shown in the Hermes Bridge app on the phone (A-Z without I/O, and 2-9; 12 characters on new installs, older 6-character codes still work)",
                     "pattern": "^[A-HJ-NP-Z2-9]{6,32}$",
                 },
             },
@@ -1894,6 +2006,21 @@ _SCHEMAS = {
                     "type": "string",
                     "description": "Name for this macro (for logging)",
                     "default": "unnamed",
+                },
+                "step_delay_ms": {
+                    "type": "integer",
+                    "description": "Delay between steps in milliseconds (default 500)",
+                    "default": 500,
+                },
+                "macro_timeout_ms": {
+                    "type": "integer",
+                    "description": "Total wall-clock budget in milliseconds (default 300000)",
+                    "default": 300000,
+                },
+                "max_steps": {
+                    "type": "integer",
+                    "description": "Maximum number of steps (default 20)",
+                    "default": 20,
                 },
             },
             "required": ["steps"],
@@ -2189,48 +2316,48 @@ _SCHEMAS = {
 # ── Tool handlers map ──────────────────────────────────────────────────────────
 
 _HANDLERS = {
-    "android_ping": lambda args, **kw: android_ping(),
-    "android_read_screen": lambda args, **kw: android_read_screen(**args),
-    "android_tap": lambda args, **kw: android_tap(**args),
-    "android_tap_text": lambda args, **kw: android_tap_text(**args),
-    "android_type": lambda args, **kw: android_type(**args),
-    "android_swipe": lambda args, **kw: android_swipe(**args),
-    "android_open_app": lambda args, **kw: android_open_app(**args),
-    "android_press_key": lambda args, **kw: android_press_key(**args),
-    "android_screenshot": lambda args, **kw: android_screenshot(),
-    "android_scroll": lambda args, **kw: android_scroll(**args),
-    "android_wait": lambda args, **kw: android_wait(**args),
-    "android_get_apps": lambda args, **kw: android_get_apps(),
-    "android_current_app": lambda args, **kw: android_current_app(),
-    "android_setup": lambda args, **kw: android_setup(**args),
-    "android_clipboard_read": lambda args, **kw: android_clipboard_read(),
-    "android_clipboard_write": lambda args, **kw: android_clipboard_write(**args),
-    "android_notifications": lambda args, **kw: android_notifications(**args),
-    "android_long_press": lambda args, **kw: android_long_press(**args),
-    "android_drag": lambda args, **kw: android_drag(**args),
-    "android_describe_node": lambda args, **kw: android_describe_node(**args),
-    "android_screen_hash": lambda args, **kw: android_screen_hash(),
-    "android_macro": lambda args, **kw: android_macro(**args),
-    "android_location": lambda args, **kw: android_location(),
-    "android_send_sms": lambda args, **kw: android_send_sms(**args),
-    "android_call": lambda args, **kw: android_call(**args),
-    "android_speak": lambda args, **kw: android_speak(**args),
-    "android_speak_stop": lambda args, **kw: android_speak_stop(),
-    "android_events": lambda args, **kw: android_events(**args),
-    "android_event_stream": lambda args, **kw: android_event_stream(**args),
-    "android_screen_record": lambda args, **kw: android_screen_record(**args),
-    "android_mic_record": lambda args, **kw: android_mic_record(**args),
-    "android_mic_stop": lambda args, **kw: android_mic_stop(),
-    "android_mic_status": lambda args, **kw: android_mic_status(),
-    "android_mic_fetch": lambda args, **kw: android_mic_fetch(**args),
-    "android_read_widgets": lambda args, **kw: android_read_widgets(),
-    "android_find_nodes": lambda args, **kw: android_find_nodes(**args),
-    "android_diff_screen": lambda args, **kw: android_diff_screen(**args),
-    "android_pinch": lambda args, **kw: android_pinch(**args),
-    "android_media": lambda args, **kw: android_media(**args),
-    "android_search_contacts": lambda args, **kw: android_search_contacts(**args),
-    "android_send_intent": lambda args, **kw: android_send_intent(**args),
-    "android_broadcast": lambda args, **kw: android_broadcast(**args),
+    "android_ping": lambda args, **kw: _call_handler("android_ping", android_ping, args, kw),
+    "android_read_screen": lambda args, **kw: _call_handler("android_read_screen", android_read_screen, args, kw),
+    "android_tap": lambda args, **kw: _call_handler("android_tap", android_tap, args, kw),
+    "android_tap_text": lambda args, **kw: _call_handler("android_tap_text", android_tap_text, args, kw),
+    "android_type": lambda args, **kw: _call_handler("android_type", android_type, args, kw),
+    "android_swipe": lambda args, **kw: _call_handler("android_swipe", android_swipe, args, kw),
+    "android_open_app": lambda args, **kw: _call_handler("android_open_app", android_open_app, args, kw),
+    "android_press_key": lambda args, **kw: _call_handler("android_press_key", android_press_key, args, kw),
+    "android_screenshot": lambda args, **kw: _call_handler("android_screenshot", android_screenshot, args, kw),
+    "android_scroll": lambda args, **kw: _call_handler("android_scroll", android_scroll, args, kw),
+    "android_wait": lambda args, **kw: _call_handler("android_wait", android_wait, args, kw),
+    "android_get_apps": lambda args, **kw: _call_handler("android_get_apps", android_get_apps, args, kw),
+    "android_current_app": lambda args, **kw: _call_handler("android_current_app", android_current_app, args, kw),
+    "android_setup": lambda args, **kw: _call_handler("android_setup", android_setup, args, kw),
+    "android_clipboard_read": lambda args, **kw: _call_handler("android_clipboard_read", android_clipboard_read, args, kw),
+    "android_clipboard_write": lambda args, **kw: _call_handler("android_clipboard_write", android_clipboard_write, args, kw),
+    "android_notifications": lambda args, **kw: _call_handler("android_notifications", android_notifications, args, kw),
+    "android_long_press": lambda args, **kw: _call_handler("android_long_press", android_long_press, args, kw),
+    "android_drag": lambda args, **kw: _call_handler("android_drag", android_drag, args, kw),
+    "android_describe_node": lambda args, **kw: _call_handler("android_describe_node", android_describe_node, args, kw),
+    "android_screen_hash": lambda args, **kw: _call_handler("android_screen_hash", android_screen_hash, args, kw),
+    "android_macro": lambda args, **kw: _call_handler("android_macro", android_macro, args, kw),
+    "android_location": lambda args, **kw: _call_handler("android_location", android_location, args, kw),
+    "android_send_sms": lambda args, **kw: _call_handler("android_send_sms", android_send_sms, args, kw),
+    "android_call": lambda args, **kw: _call_handler("android_call", android_call, args, kw),
+    "android_speak": lambda args, **kw: _call_handler("android_speak", android_speak, args, kw),
+    "android_speak_stop": lambda args, **kw: _call_handler("android_speak_stop", android_speak_stop, args, kw),
+    "android_events": lambda args, **kw: _call_handler("android_events", android_events, args, kw),
+    "android_event_stream": lambda args, **kw: _call_handler("android_event_stream", android_event_stream, args, kw),
+    "android_screen_record": lambda args, **kw: _call_handler("android_screen_record", android_screen_record, args, kw),
+    "android_mic_record": lambda args, **kw: _call_handler("android_mic_record", android_mic_record, args, kw),
+    "android_mic_stop": lambda args, **kw: _call_handler("android_mic_stop", android_mic_stop, args, kw),
+    "android_mic_status": lambda args, **kw: _call_handler("android_mic_status", android_mic_status, args, kw),
+    "android_mic_fetch": lambda args, **kw: _call_handler("android_mic_fetch", android_mic_fetch, args, kw),
+    "android_read_widgets": lambda args, **kw: _call_handler("android_read_widgets", android_read_widgets, args, kw),
+    "android_find_nodes": lambda args, **kw: _call_handler("android_find_nodes", android_find_nodes, args, kw),
+    "android_diff_screen": lambda args, **kw: _call_handler("android_diff_screen", android_diff_screen, args, kw),
+    "android_pinch": lambda args, **kw: _call_handler("android_pinch", android_pinch, args, kw),
+    "android_media": lambda args, **kw: _call_handler("android_media", android_media, args, kw),
+    "android_search_contacts": lambda args, **kw: _call_handler("android_search_contacts", android_search_contacts, args, kw),
+    "android_send_intent": lambda args, **kw: _call_handler("android_send_intent", android_send_intent, args, kw),
+    "android_broadcast": lambda args, **kw: _call_handler("android_broadcast", android_broadcast, args, kw),
 }
 
 # ── Registry registration ──────────────────────────────────────────────────────
