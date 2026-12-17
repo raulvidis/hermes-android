@@ -46,12 +46,12 @@ import kotlinx.coroutines.delay
  *  - MESSAGE FRAMING: commands in, request_id-stamped JSON results out.
  *  - ERROR HANDLING: malformed or unaddressable commands answer with an
  *    error envelope instead of killing the connection; an unreachable relay
- *    exhausts the retry budget instead of looping forever.
+ *    keeps retrying with bounded delays.
  *  - STATE TRANSITIONS: connecting → connected → closed/reconnecting →
- *    terminal failure, and user disconnect cancelling a pending reconnect.
+ *    recovery, and user disconnect cancelling a pending reconnect.
  *
  * Reconnect backoff is driven through RelayClient.backoffDelay (test seam)
- * so the retry cap can be observed without waiting out real seconds; the
+ * so long outages can be observed without waiting out real seconds; the
  * backoff VALUES themselves are covered by ReconnectPolicyTest.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -410,28 +410,39 @@ class RelayClientRelayTest {
     // -------------------------------------------------- reconnect cap/backoff
 
     @Test
-    fun `an unreachable relay stops after the retry cap instead of looping forever`() {
-        // The relay refuses the handshake (a 401 is what a wrong or rotated
-        // code produces). More rejections than the budget could ever consume.
-        repeat(8) { server.enqueue(MockResponse().setResponseCode(401)) }
-
+    fun `relay returns after eight failed handshakes without manual connect`() {
+        val first = RelayPeer()
+        val recovered = RelayPeer()
+        server.enqueue(MockResponse().withWebSocketUpgrade(first))
+        repeat(8) { server.enqueue(MockResponse().setResponseCode(503)) }
+        server.enqueue(MockResponse().withWebSocketUpgrade(recovered))
         connectToRelay()
+        assertTrue(first.awaitOpen())
+        awaitStatus("Connected to")
+        first.socket?.close(1000, "maintenance")
+        assertTrue(recovered.awaitOpen())
+        awaitCondition("connected after outage") { RelayClient.isConnected }
+        assertEquals(10, server.requestCount)
+        assertEquals(9, backoffs.size)
+        assertTrue(backoffs.all { it in 1000L..300000L })
+    }
 
-        awaitStatus("Failed to connect after 5 attempts")
-
-        // 1 initial attempt + 5 budgeted retries; the 6th failure is terminal.
-        assertEquals(6, server.requestCount)
-        assertEquals(
-            "backoff doubles from 1s and stays under the 30s cap",
-            listOf(1000L, 2000L, 4000L, 8000L, 16000L),
-            backoffs.toList(),
-        )
-        assertFalse(RelayClient.isConnected)
-
-        // Terminal means terminal: nothing else fires after exhaustion.
-        Thread.sleep(700)
-        idleMainLooper()
-        assertEquals(6, server.requestCount)
+    @Test
+    fun `network recovery wakes one pending retry and service rebind does not duplicate it`() {
+        val recovered = RelayPeer()
+        val gate = CompletableDeferred<Unit>()
+        RelayClient.backoffDelay = { gate.await() }
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().withWebSocketUpgrade(recovered))
+        connectToRelay()
+        awaitStatus("Reconnecting in 1s")
+        RelayClient.onNetworkAvailable()
+        RelayClient.onNetworkAvailable()
+        gate.complete(Unit)
+        assertTrue(recovered.awaitOpen())
+        awaitCondition("connected after network change") { RelayClient.isConnected }
+        RelayClient.onServiceReady()
+        assertEquals(2, server.requestCount)
     }
 
     @Test
@@ -441,7 +452,8 @@ class RelayClientRelayTest {
         RelayClient.backoffDelay = { backoffs += it; gate.await() }
 
         connectToRelay()
-        awaitStatus("Reconnecting in 1s") // the reconnect is scheduled and parked
+        awaitStatus("Reconnecting in 300s")
+        RelayClient.onNetworkAvailable() // Cannot bypass the authentication cooldown.
 
         RelayClient.disconnect() // user-initiated: must cancel that attempt
         gate.complete(Unit) // release the park; nothing must come of it
@@ -463,6 +475,8 @@ class RelayClientRelayTest {
         // holds *now*, not one captured at connect() time.
         val rotatedCode = PairingManager.regenerateCode()
 
+        RuntimeEnvironment.getApplication().getSharedPreferences("hermes_bridge_prefs", 0)
+            .edit().remove("relay_auto_connect").apply() // upgrade from pre-opt-out version
         RelayClient.serverUrl = "http://localhost:${server.port}"
         RelayClient.autoConnect()
 

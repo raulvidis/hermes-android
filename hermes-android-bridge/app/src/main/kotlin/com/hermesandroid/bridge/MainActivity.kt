@@ -251,7 +251,7 @@ class MainActivity : Activity() {
                     else -> 0xFF888888.toInt()
                 }
             )
-            btnDisconnect.visibility = if (connected || RelayClient.isConnected) View.VISIBLE else View.GONE
+            btnDisconnect.visibility = if (RelayClient.connectionWanted) View.VISIBLE else View.GONE
             btnConnect.text = if (RelayClient.isConnected) "CONNECTED" else "CONNECT"
             btnConnect.background = getDrawable(
                 if (RelayClient.isConnected) R.drawable.bg_input_dark else R.drawable.bg_button_orange
@@ -305,7 +305,7 @@ class MainActivity : Activity() {
                 if (warning != null) 0xFFFF5252.toInt() else 0xFF4CAF50.toInt()
             )
         } else {
-            btnDisconnect.visibility = View.GONE
+            btnDisconnect.visibility = if (RelayClient.connectionWanted) View.VISIBLE else View.GONE
             btnConnect.text = "CONNECT"
             btnConnect.background = getDrawable(R.drawable.bg_button_orange)
             btnConnect.setTextColor(0xFF1A1A1A.toInt())

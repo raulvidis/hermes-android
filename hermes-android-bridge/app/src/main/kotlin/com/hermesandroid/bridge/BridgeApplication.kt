@@ -28,6 +28,7 @@ class BridgeApplication : Application() {
 
         // Initialize relay client and auto-connect if previously configured
         RelayClient.init(applicationContext)
+        RelayClient.observeNetwork(this)
         RelayClient.autoConnect()
     }
 }

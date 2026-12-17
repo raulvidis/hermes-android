@@ -2,6 +2,8 @@ package com.hermesandroid.bridge.client
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.ConnectivityManager
+import android.net.Network
 import android.util.Log
 import com.hermesandroid.bridge.BridgeApplication
 import com.hermesandroid.bridge.BuildConfig
@@ -23,7 +25,7 @@ import java.security.MessageDigest
  * Receives commands over WebSocket, dispatches them to [CommandDispatcher],
  * and sends results back.
  *
- * Auto-reconnects on disconnect with exponential backoff (1s, 2s, 4s, 8s, max 30s).
+ * Auto-reconnects on disconnect with exponential backoff and jitter (max 5 min).
  */
 object RelayClient {
 
@@ -39,8 +41,7 @@ object RelayClient {
      * still-valid code on disk next to the rotated one.
      */
     private const val KEY_LEGACY_PAIRING_CODE = "relay_pairing_code"
-    private const val MAX_BACKOFF_MS = 30_000L
-    private const val MAX_RETRIES = 5
+    private const val KEY_AUTO_CONNECT = "relay_auto_connect"
 
     // --- Termux revival watchdog ---
     // When the relay is unreachable past these thresholds, fire the
@@ -151,7 +152,7 @@ object RelayClient {
     private var reconnectJob: Job? = null
     private var prefs: SharedPreferences? = null
     private var appContext: Context? = null
-    private val reconnectPolicy = ReconnectPolicy(maxRetries = MAX_RETRIES, maxBackoffMs = MAX_BACKOFF_MS)
+    private val reconnectPolicy = ReconnectPolicy()
     private val rotationPolicy = PairingRotationPolicy()
 
     /**
@@ -164,7 +165,7 @@ object RelayClient {
      * Test seam: how a scheduled reconnect waits out its backoff. Production
      * behaviour is exactly [delay] — the default delegates to it and nothing
      * else changes. Tests substitute an instantaneous or parkable wait so
-     * the retry cap and cancellation can be exercised without real time.
+     * long outages and cancellation can be exercised without real time.
      */
     internal var backoffDelay: suspend (Long) -> Unit = { delay(it) }
 
@@ -204,6 +205,8 @@ object RelayClient {
 
     @Volatile
     private var shouldReconnect: Boolean = false
+
+    val connectionWanted: Boolean get() = shouldReconnect
 
     var serverUrl: String?
         get() = prefs?.getString(KEY_SERVER_URL, null)
@@ -246,9 +249,8 @@ object RelayClient {
             return
         }
 
-        disconnect()
-
-        this.serverUrl = serverUrl
+        clearSession()
+        prefs?.edit()?.putString(KEY_SERVER_URL, serverUrl)?.putBoolean(KEY_AUTO_CONNECT, true)?.apply()
         shouldReconnect = true
         reconnectPolicy.reset()
         // F12: the auth classification is per attempt. A code left over from a
@@ -354,6 +356,11 @@ object RelayClient {
 
     @Synchronized
     fun disconnect() {
+        prefs?.edit()?.putBoolean(KEY_AUTO_CONNECT, false)?.apply()
+        clearSession()
+    }
+
+    private fun clearSession() {
         shouldReconnect = false
         cancelRevivalReconnect()
         reconnectJob?.cancel()
@@ -372,36 +379,81 @@ object RelayClient {
     }
 
     /** Try to auto-connect if server URL was previously saved. */
+    @Synchronized
     fun autoConnect() {
+        if (shouldReconnect || prefs?.getBoolean(KEY_AUTO_CONNECT, true) != true) return
         val url = serverUrl
         val code = pairingCode
         if (!url.isNullOrBlank() && !code.isNullOrBlank()) {
-            Log.i(TAG, "Auto-connecting to $url")
+            Log.i(TAG, "Auto-connecting")
             connect(url, code)
+        }
+    }
+
+    // Registered once by Application. Network callbacks never create a session.
+    fun observeNetwork(context: Context) {
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return
+        try {
+            manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = onNetworkAvailable()
+            })
+        } catch (_: RuntimeException) {
+            Log.w(TAG, "Network callback unavailable, using timed retries")
+        }
+    }
+
+    private fun rateLimited() = lastFailureHttpCode in setOf(401, 403, 429)
+
+    @Synchronized
+    internal fun onNetworkAvailable() {
+        if (!reconnectPending || rateLimited()) return
+        val pending = reconnectJob ?: return
+        reconnectJob = null
+        pending.cancel()
+        beginReconnectAttempt()
+    }
+
+    @Synchronized
+    fun onServiceReady() {
+        autoConnect()
+        if (isConnected) promoteService()
+    }
+
+    private fun promoteService() {
+        try {
+            BridgeAccessibilityService.instance?.startForeground()
+        } catch (_: RuntimeException) {
+            Log.w(TAG, "Foreground promotion unavailable")
         }
     }
 
     private fun doConnect(serverUrl: String, pairingCode: String) {
         val myGeneration = ++generation
         val wsUrl = buildWsUrl(serverUrl)
-        Log.i(TAG, "Connecting to $wsUrl")
+        Log.i(TAG, "Connecting to relay")
         notifyStatus(false, "Connecting to $wsUrl ...")
 
         // Token goes in the Authorization header, not the URL — query strings
         // end up verbatim in reverse-proxy access logs.
-        val request = Request.Builder()
-            .url(wsUrl)
-            .header("Authorization", "Bearer $pairingCode")
-            .build()
+        val request = try {
+            Request.Builder()
+                .url(wsUrl)
+                .header("Authorization", "Bearer $pairingCode")
+                .build()
+        } catch (_: IllegalArgumentException) {
+            disconnect()
+            notifyStatus(false, "Invalid relay configuration")
+            return
+        }
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
 
-            override fun onOpen(webSocket: WebSocket, response: Response) {
+            override fun onOpen(webSocket: WebSocket, response: Response) = synchronized(RelayClient) {
                 if (myGeneration != generation) {
                     webSocket.cancel()
-                    return
+                    return@synchronized
                 }
-                Log.i(TAG, "WebSocket connected to ${buildWsUrl(serverUrl)}")
+                Log.i(TAG, "WebSocket connected")
                 isConnected = true
                 // A session that actually opened is the re-arm: reset the failure
                 // counter AND the fire budget, so a later unrelated outage is not
@@ -409,138 +461,76 @@ object RelayClient {
                 prefs?.edit()?.putInt(KEY_FAILURES, 0)?.putInt(KEY_FIRES, 0)?.apply()
                 exhaustedNotified = false
                 lastFailureHttpCode = 0
-                // NOT a policy reset: the budget is only refilled once this
-                // session proves stable (see endSession), so a relay that
-                // accepts and instantly drops us can't retry forever.
+                // Only stable sessions reset backoff, so flapping stays slow.
                 sessionStartedNs = System.nanoTime()
-                try {
-                    BridgeAccessibilityService.instance?.startForeground()
-                } catch (e: SecurityException) {
-                    Log.w(TAG, "Could not promote bridge service to foreground", e)
-                }
+                promoteService()
                 notifyStatus(true, "Connected to $serverUrl")
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                scope?.launch {
+                val session = synchronized(RelayClient) {
+                    if (myGeneration != generation) return
+                    scope
+                }
+                session?.launch {
                     handleMessage(webSocket, text)
                 }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                Log.i(TAG, "WebSocket closing: $code $reason")
+                Log.i(TAG, "WebSocket closing: $code")
                 webSocket.close(1000, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (myGeneration != generation) return
-                Log.i(TAG, "WebSocket closed: $code $reason")
-                isConnected = false
-                endSession()
-                notifyStatus(false, "Closed: code=$code $reason")
-                scheduleReconnect()
+                scheduleReconnect(myGeneration, 0)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                val httpCode = response?.code ?: 0
-                // Guarded write, before the early return: see recordFailureHttpCode.
-                recordFailureHttpCode(myGeneration, httpCode)
-                if (myGeneration != generation) return
-                // Audited for F35 and deliberately left as-is: this is a transport
-                // failure, so `t.message` can carry the relay's host — which line 381
-                // already logs on purpose — and nothing from the device. It is also
-                // the text the user sees on the relay status line, where "Unable to
-                // resolve host" is the difference between a diagnosable failure and
-                // an opaque one.
-                val errorDetail = "Error: ${t.javaClass.simpleName}: ${t.message} (HTTP $httpCode)"
-                Log.e(TAG, "WebSocket failure: $errorDetail", t)
-                isConnected = false
-                endSession()
-                notifyStatus(false, errorDetail)
-                scheduleReconnect()
+                scheduleReconnect(myGeneration, response?.code ?: 0)
             }
         })
     }
 
-    // Invoked from OkHttp callback threads; the policy and the pending flag are
-    // read-modify-written together, so serialize the whole decision.
     @Synchronized
-    private fun scheduleReconnect() {
-        if (!shouldReconnect) return
-        val url = serverUrl ?: return
-        val code = pairingCode ?: return
-        // Resolve the scope BEFORE burning budget or raising reconnectPending:
-        // a late callback after disconnect() finds a null scope, and committing
-        // that state with no coroutine to clear it would stall reconnects for good.
+    private fun scheduleReconnect(source: Int, httpCode: Int) {
+        if (source != generation || !shouldReconnect || reconnectPending) return
         val activeScope = scope ?: return
+        recordFailureHttpCode(source, httpCode)
+        generation++ // Retire all callbacks from this socket before scheduling.
+        isConnected = false
+        endSession()
+        webSocket = null
 
-        // onClosed and onFailure can both fire for one dead socket; only one of
-        // them should turn into an attempt. This must come BEFORE the exhausted
-        // check: otherwise the second callback sees the budget the first one
-        // just spent and declares failure while that final attempt is still
-        // waiting out its backoff, silently skipping the last retry.
-        if (reconnectPending) return
-
-        // Each failed attempt fires onFailure/onClosed, which lands back here.
-        // Bail out once the shared attempt budget is spent — otherwise an
-        // unreachable address reconnects forever.
-        if (reconnectPolicy.isExhausted) {
-            shouldReconnect = false
-            reconnectPending = false
-            // Retire the dead socket's listener too, otherwise a late callback
-            // from it overwrites the terminal status the user needs to see.
-            generation++
-            // Its onClosed/onFailure will now be ignored, so drop the session
-            // clock here — a stale start time would otherwise make the NEXT
-            // session look long enough to refill the retry budget.
-            sessionStartedNs = 0L
-            webSocket?.cancel()
-            webSocket = null
-            notifyStatus(false, "Failed to connect after ${reconnectPolicy.limit} attempts. Tap Connect to retry.")
+        // Preserve the opt-in watchdog's old six-failure cadence and fire limit.
+        val backoff = reconnectPolicy.nextBackoffMs(rateLimited())
+        if (reconnectPolicy.attempts % 6 == 0 && !rateLimited()) {
             maybeFireTermuxRevival()
-            return
+            if (revivalReconnectJob != null) return
         }
 
         reconnectPending = true
-
-        val backoff = reconnectPolicy.nextBackoffMs()
-        val attempt = reconnectPolicy.attempts
-
+        val prefix = if (httpCode == 0) "" else "HTTP $httpCode. "
+        notifyStatus(false, "${prefix}Reconnecting in ${backoff / 1000}s...")
         reconnectJob = activeScope.launch {
-            Log.i(TAG, "Reconnecting in ${backoff}ms... (attempt $attempt/${reconnectPolicy.limit})")
-            notifyStatus(false, "Reconnecting in ${backoff / 1000}s... (attempt $attempt/${reconnectPolicy.limit})")
             backoffDelay(backoff)
-            beginReconnectAttempt(url, code)
+            val self = coroutineContext[Job]
+            synchronized(RelayClient) {
+                if (self === reconnectJob && isActive) beginReconnectAttempt()
+            }
         }
     }
 
-    /**
-     * Clearing [reconnectPending] and starting the attempt must happen as one
-     * step under the same monitor as [scheduleReconnect]; clearing it earlier
-     * lets a callback slip through and launch a second reconnect coroutine.
-     */
     @Synchronized
-    private fun beginReconnectAttempt(url: String, code: String) {
+    private fun beginReconnectAttempt() {
         reconnectPending = false
+        reconnectJob = null
         if (!shouldReconnect || isConnected) return
-        // Supersede the old listener BEFORE cancelling its socket: cancel()
-        // drives that listener's onFailure, and if it still matched the current
-        // generation it would re-enter scheduleReconnect and burn an attempt on
-        // our own teardown.
-        generation++
-        // Retired listener => no endSession() for it; drop the clock so the
-        // next session is measured from its own start, not this one's.
-        sessionStartedNs = 0L
-        // F12: this attempt starts unclassified, exactly as connect() does.
         lastFailureHttpCode = 0
-        // Cancel the previous WebSocket before opening a new one, otherwise its
-        // listener stays active and can fire out-of-order callbacks
-        // (onOpen/onFailure) that set isConnected or push duplicate statuses.
-        webSocket?.cancel()
-        connector(url, code)
+        connector(serverUrl ?: return, pairingCode ?: return)
     }
 
-    /** A session that had opened is over — refill the budget only if it was stable. */
+    /** A session that had opened is over — reset the backoff only if it was stable. */
     private fun endSession() {
         val startedNs = sessionStartedNs
         if (startedNs == 0L) return
@@ -648,12 +638,7 @@ object RelayClient {
             synchronized(this) {
                 // A second watchdog fire supersedes the reconnect already waiting.
                 revivalReconnectJob?.cancel()
-                // The only caller is the exhausted-budget path, which has just set
-                // shouldReconnect = false. The watchdog is deliberately scheduling
-                // another attempt, so re-arm the flag the guard below reads;
-                // otherwise F11's own check would cancel the reconnect the revival
-                // just asked for. disconnect() and connect() clear it again, which
-                // is what makes the guard mean "the user still wants this".
+                // A successful watchdog launch replaces the regular timer.
                 shouldReconnect = true
                 // revivalScope, not scope: see its doc. Launching on the
                 // per-connection scope made this coroutine cancel itself the instant
