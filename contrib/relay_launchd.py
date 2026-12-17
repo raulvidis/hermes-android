@@ -3,7 +3,9 @@
 Set ANDROID_BRIDGE_TOKEN in ~/.hermes/.env (chmod 600). Existing relay host,
 port and TLS settings apply. Stop any other listener on that port first.
 Run python contrib/relay_launchd.py install to start now and at login.
-Repeat install after code changes or credential rotation. Keep the venv.
+Keep the venv outside the checkout and Desktop, Documents or Downloads
+(for example ~/.venvs/hermes-relay). Repeat install after code changes or
+credential rotation. Use absolute paths for TLS files.
 Use status for process state and uninstall to remove the agent and its code.
 No sudo. The default bind remains localhost. Use TLS for remote connections.
 """
@@ -31,8 +33,19 @@ SCRIPT = Path(__file__).resolve()
 def configuration():
     return {
         "Label": LABEL,
-        "ProgramArguments": [sys.executable, "-I", "-B", str(APP / SCRIPT.name), "run"],
-        "EnvironmentVariables": {"HERMES_HOME": str(HOME / ".hermes")},
+        "WorkingDirectory": str(APP),
+        "ProgramArguments": [
+            "/usr/bin/env",
+            "-i",
+            f"HOME={HOME}",
+            f"HERMES_HOME={HOME / '.hermes'}",
+            "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+            sys.executable,
+            "-I",
+            "-B",
+            str(APP / SCRIPT.name),
+            "run",
+        ],
         "RunAtLoad": True,
         "KeepAlive": True,
         "ThrottleInterval": 30,
@@ -59,7 +72,19 @@ def unload():
         raise SystemExit("Could not unload relay")
 
 
+def check_interpreter():
+    # Resolve the directory only. A venv's python often links to a system binary,
+    # but pyvenv.cfg and packages are still accessed through the venv path.
+    directory = Path(sys.executable).parent.resolve()
+    restricted = [HOME / name for name in ("Desktop", "Documents", "Downloads")]
+    if any(directory.is_relative_to(root) for root in [SCRIPT.parents[1], *restricted]):
+        raise SystemExit(
+            "Use a stable Python environment such as ~/.venvs/hermes-relay"
+        )
+
+
 def install():
+    check_interpreter()
     import aiohttp  # noqa: F401 -- check the interpreter before replacing a working agent
 
     env = HOME / ".hermes/.env"

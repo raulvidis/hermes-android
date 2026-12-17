@@ -17,9 +17,23 @@ def test_configuration_has_no_credentials(monkeypatch):
     monkeypatch.setenv("ANDROID_BRIDGE_TOKEN", private)
     config = agent.configuration()
     assert private.encode() not in plistlib.dumps(config)
+    assert config["WorkingDirectory"] == str(agent.APP)
+    assert config["ProgramArguments"][:2] == ["/usr/bin/env", "-i"]
     assert config["RunAtLoad"] and config["KeepAlive"]
     assert config["ThrottleInterval"] >= 30
     assert config["StandardOutPath"] == config["StandardErrorPath"] == os.devnull
+
+
+@pytest.mark.parametrize("folder", ["Desktop", "Documents", "Downloads", "checkout"])
+def test_unstable_venv_is_rejected_before_unloading(tmp_path, monkeypatch, folder):
+    monkeypatch.setattr(agent, "HOME", tmp_path)
+    monkeypatch.setattr(agent, "SCRIPT", tmp_path / "checkout/contrib/relay_launchd.py")
+    python = tmp_path / folder / "venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(python))
+    with pytest.raises(SystemExit, match="stable Python"):
+        agent.check_interpreter()
 
 
 @pytest.mark.skipif(
@@ -63,7 +77,10 @@ def test_launchd_restart(tmp_path):
         execute("install")
         wait_listener(True)
         assert execute("status") == "running"
-        assert agent.launchctl("kill", "SIGKILL", f"{agent.DOMAIN}/{label}").returncode == 0
+        assert (
+            agent.launchctl("kill", "SIGKILL", f"{agent.DOMAIN}/{label}").returncode
+            == 0
+        )
         wait_listener(False)
         wait_listener(True)
     finally:
