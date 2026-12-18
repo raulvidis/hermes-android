@@ -75,6 +75,7 @@ class TestPythonWorkflowTriggers:
         text = WORKFLOW.read_text(encoding="utf-8")
         read_by_tests = {
             "docs/architecture.md",
+            "contrib/relay_launchd.py",
             "hermes-android-bridge/app/build.gradle.kts",
             "hermes-android-bridge/app/src/main/kotlin/com/hermesandroid/bridge/server/CommandDispatcher.kt",
             "hermes-android-bridge/app/src/main/kotlin/com/hermesandroid/bridge/client/RelayClient.kt",

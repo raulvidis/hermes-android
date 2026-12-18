@@ -6,6 +6,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import com.hermesandroid.bridge.client.RelayClient
 
 class BridgeAccessibilityService : AccessibilityService() {
 
@@ -32,6 +33,7 @@ class BridgeAccessibilityService : AccessibilityService() {
                     AccessibilityServiceInfo.DEFAULT
             notificationTimeout = 100
         }
+        RelayClient.onServiceReady()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -72,7 +74,7 @@ class BridgeAccessibilityService : AccessibilityService() {
         val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             android.app.Notification.Builder(this, channelId)
                 .setContentTitle("Hermes Bridge")
-                .setContentText("Connected to server")
+                .setContentText("Relay active")
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setOngoing(true)
                 .build()
@@ -80,7 +82,7 @@ class BridgeAccessibilityService : AccessibilityService() {
             @Suppress("DEPRECATION")
             android.app.Notification.Builder(this)
                 .setContentTitle("Hermes Bridge")
-                .setContentText("Connected to server")
+                .setContentText("Relay active")
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setOngoing(true)
                 .build()

@@ -43,6 +43,12 @@ internal object AppIntentCommands {
         return result to 200
     }
 
+    suspend fun openUrl(body: JsonObject): Pair<Any, Int> {
+        val url = body.nonBlank("url") ?: return err("Missing url")
+        val result = ActionExecutor.openUrl(url)
+        return result to 200
+    }
+
     suspend fun broadcast(body: JsonObject): Pair<Any, Int> {
         val action = body.nonBlank("action") ?: return err("Missing action")
         val extrasObj = body.get("extras")?.takeIf { it.isJsonObject }?.asJsonObject

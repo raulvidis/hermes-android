@@ -143,7 +143,7 @@ class RelayClientPairingCodeTest {
     }
 
     @Test
-    fun `autoConnect after rotation presents the new code`() {
+    fun `explicit disconnect survives rotation and service rebind`() {
         val old = PairingManager.regenerateCode()
         RelayClient.connect("wss://relay.example", old)
         RelayClient.disconnect()
@@ -151,7 +151,10 @@ class RelayClientPairingCodeTest {
 
         val new = PairingManager.regenerateCode()
         RelayClient.autoConnect()
-
+        RelayClient.onServiceReady()
+        RelayClient.onNetworkAvailable()
+        assertTrue(dialed.isEmpty())
+        RelayClient.connect("wss://relay.example")
         assertEquals(listOf("wss://relay.example" to new), dialed)
     }
 

@@ -4,6 +4,13 @@ All notable changes to this project are documented here. Format based on [Keep a
 
 ## [Unreleased]
 
+### Added
+- Optional [macOS LaunchAgent](docs/launchd.md) for login startup and crash recovery, with listener verification, private startup diagnostics and a bounded wait on reinstall.
+
+### Changed
+- Android keeps retrying relay connections with jitter up to five minutes apart. Network recovery can wake a pending retry. Disconnect persists until the next manual Connect.
+- The relay status shows the failure, watchdog notice and retry delay together. Missing connection settings now stop retries with a visible explanation.
+
 ## [0.6.0] - 2026-12-02
 
 ### Added
