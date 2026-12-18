@@ -116,6 +116,9 @@ object ActionExecutor {
     fun sendIntent(action: String, dataUri: String? = null, extras: Map<String, String>? = null, packageOverride: String? = null): ActionResult =
         AppIntentExecutor.sendIntent(action, dataUri, extras, packageOverride)
 
+    fun openUrl(url: String): ActionResult =
+        AppIntentExecutor.openUrl(url)
+
     fun sendBroadcast(action: String, extras: Map<String, String>? = null): ActionResult =
         AppIntentExecutor.sendBroadcast(action, extras)
 

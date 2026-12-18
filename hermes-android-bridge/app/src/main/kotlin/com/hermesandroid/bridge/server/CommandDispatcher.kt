@@ -240,6 +240,8 @@ object CommandDispatcher {
 
             method == "GET" && path == "/contacts" -> DeviceCommands.contacts(params)
 
+            method == "POST" && path == "/open_url" -> AppIntentCommands.openUrl(body)
+
             method == "POST" && path == "/intent" -> AppIntentCommands.intent(body)
 
             method == "POST" && path == "/broadcast" -> AppIntentCommands.broadcast(body)
