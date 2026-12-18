@@ -9,6 +9,10 @@ read_when:
 
 ## Phone won't connect
 
+- The status line includes the exception or WebSocket close reason, any HTTP or close code, and the next delay. Retries continue indefinitely with jitter up to five minutes. A fresh network can wake a pending retry. HTTP 401, 403 and 429 always wait five minutes.
+- If retries stopped after **Disconnect**, tap **Connect** to enable automatic connection again. This choice survives app restarts. If the app reports missing settings, check both the relay URL and pairing code.
+- For macOS startup errors, see the [private LaunchAgent log and recovery steps](launchd.md#verification).
+
 - `android_ping()` shows no phone → confirm the app shows "Connected"; re-enter server address + code.
 - Behind NAT? Relay mode is correct (phone connects out). Don't port-forward.
 - Direct USB: run `adb forward tcp:8765 tcp:8765`, set `ANDROID_BRIDGE_URL=http://localhost:8765`.
@@ -51,9 +55,9 @@ read_when:
 Only relevant with the opt-in **Termux Auto-Revival** switch on. See `docs/configuration.md` for the full contract.
 
 - Status shows "Revival blocked — allow Termux RUN_COMMAND (Termux > Allow external apps)" → `startService` threw `SecurityException`. Grant Termux > Settings > *Allow external apps*; declaring `com.termux.permission.RUN_COMMAND` in the manifest is not enough.
-- Status shows "Stack unreachable — firing Termux revival (1/3)…" but nothing restarts → the script is not at the path the bridge uses, `RelayClient.DEFAULT_REVIVAL_SCRIPT` = `/data/data/com.termux/files/home/.termux/boot/start-hermes.sh`. The path is not configurable and has no UI, so create that exact file (absolute, inside Termux's home, executable) or leave the switch off. Check Termux's own log for the `RUN_COMMAND` error.
-- Status shows "Revival stopped after 3 attempts — check the server URL and pairing code, then tap Connect" → the fire budget is spent. This is deliberate: the trigger is "the relay is unreachable", which a wrong server URL, a rotated pairing code or a server that is simply down all look like, and restarting Termux cannot fix any of them. Fix the cause, then reconnect — a session that opens refills the budget.
-- The relay is unreachable and the watchdog never fires → an HTTP 401/403 is excluded on purpose (a credential problem, not a dead stack). So is a disabled switch, which is the default.
+- Status shows "Stack unreachable — firing Termux revival (1/3)" but nothing restarts → the script is not at the path the bridge uses, `RelayClient.DEFAULT_REVIVAL_SCRIPT` = `/data/data/com.termux/files/home/.termux/boot/start-hermes.sh`. The path is not configurable and has no UI, so create that exact file (absolute, inside Termux's home, executable) or leave the switch off. Check Termux's own log for the `RUN_COMMAND` error.
+- **Revival stopped after 3 attempts** means the Termux restart allowance is spent. Relay retries continue and a successful connection restores the allowance.
+- The watchdog is off by default. When enabled, it checks every sixth failure and needs three qualifying checks. HTTP 401, 403 and 429 skip that checkpoint. Allow at least ten minutes between restart requests.
 
 ## Microphone
 

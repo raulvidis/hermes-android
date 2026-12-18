@@ -15,7 +15,10 @@ Automated: `pytest tests/` (Python toolset) and `cd hermes-android-bridge && ./g
 2. `android_setup("<code>")` → relay starts, returns `user_instructions`.
 3. Enter server address + code in app → Connect.
 4. `android_ping()` → reports phone connected.
-5. Kill WiFi briefly → confirm auto-reconnect (exponential backoff).
+5. Stop the test relay for at least eight failed attempts. Check that the status shows the failure reason and a delay that never exceeds five minutes. Restore the relay and confirm the phone reconnects without tapping **Connect**.
+   - During another outage, restore Wi-Fi and verify a pending transport retry starts promptly. Check that an HTTP 401, 403 or 429 still waits five minutes.
+   - Tap **Disconnect** during backoff. Reopen the app and switch networks. Verify it stays disconnected until **Connect**.
+   - On macOS, follow the [LaunchAgent checks](launchd.md#verification) on a disposable configuration.
 
 ## Core interaction
 
@@ -68,7 +71,7 @@ Automated: `pytest tests/` (Python toolset) and `cd hermes-android-bridge && ./g
 
 ## Termux auto-revival (opt-in)
 
-31. Fresh install → the "Termux Auto-Revival (opt-in)" switch is OFF. With it ON and an unreachable relay, the `RUN_COMMAND` intent fires only after 3 exhausted reconnect cycles and at most once per 10 minutes, a reconnect is attempted ~30s later, and a missing Termux permission surfaces as a visible status rather than a silent failure (#100).
+31. Verify Termux Auto-Revival defaults to OFF. Enable it with an unreachable test relay. The first restart request follows three qualifying watchdog checks (every sixth failure). Verify a 30-second reconnect after a successful request and a ten-minute minimum between requests. Deny external commands and verify the blocked notice shares the retry status. After three requests without a connection, confirm the limit notice remains visible for that retry and ordinary retries continue.
 
 ## AAOS (if applicable)
 

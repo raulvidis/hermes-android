@@ -483,17 +483,26 @@ object RelayClient {
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                scheduleReconnect(myGeneration, 0)
+                scheduleReconnect(myGeneration, 0, "WebSocket closed (close $code)", reason, pairingCode)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                scheduleReconnect(myGeneration, response?.code ?: 0)
+                val httpCode = response?.code ?: 0
+                val kind = t.javaClass.simpleName.ifBlank { "WebSocket error" }
+                val summary = if (httpCode == 0) kind else "$kind (HTTP $httpCode)"
+                scheduleReconnect(myGeneration, httpCode, summary, t.message, pairingCode)
             }
         })
     }
 
     @Synchronized
-    private fun scheduleReconnect(source: Int, httpCode: Int) {
+    private fun scheduleReconnect(
+        source: Int,
+        httpCode: Int,
+        summary: String,
+        message: String?,
+        credential: String,
+    ) {
         if (source != generation || !shouldReconnect || reconnectPending) return
         val activeScope = scope ?: return
         recordFailureHttpCode(source, httpCode)
@@ -502,16 +511,27 @@ object RelayClient {
         endSession()
         webSocket = null
 
-        // Preserve the opt-in watchdog's old six-failure cadence and fire limit.
+        // Log only the class and code. A throwable or peer reason may include
+        // the host, credentials or other private data. Keep details on-device.
+        Log.e(TAG, "Relay failure: $summary")
+        val detail = message.orEmpty()
+            .replace(credential, "[redacted]", ignoreCase = true)
+            .replace(Regex("""(?i)\b(bearer\s+|(?:token|password|secret|key)=)\S+"""), "$1[redacted]")
+            .replace(Regex("""(?i)\b(?:https?|wss?)://\S+"""), "[relay]")
+            .replace(Regex("""\s+"""), " ").trim().take(160)
+        val failure = if (detail.isEmpty()) summary else "$summary: $detail"
+
         val backoff = reconnectPolicy.nextBackoffMs(rateLimited())
-        if (reconnectPolicy.attempts % 6 == 0 && !rateLimited()) {
+        val watchdog = if (reconnectPolicy.attempts % 6 == 0 && !rateLimited()) {
             maybeFireTermuxRevival()
-            if (revivalReconnectJob != null) return
-        }
+        } else null
+        val revivalPending = revivalReconnectJob != null
+        val waitMs = if (revivalPending) REVIVAL_RECONNECT_DELAY_MS else backoff
+        val retry = "Reconnecting in ${waitMs / 1000}s..."
+        notifyStatus(false, listOfNotNull(failure, watchdog, retry).joinToString(" — "))
+        if (revivalPending) return
 
         reconnectPending = true
-        val prefix = if (httpCode == 0) "" else "HTTP $httpCode. "
-        notifyStatus(false, "${prefix}Reconnecting in ${backoff / 1000}s...")
         reconnectJob = activeScope.launch {
             backoffDelay(backoff)
             val self = coroutineContext[Job]
@@ -527,7 +547,14 @@ object RelayClient {
         reconnectJob = null
         if (!shouldReconnect || isConnected) return
         lastFailureHttpCode = 0
-        connector(serverUrl ?: return, pairingCode ?: return)
+        val url = serverUrl
+        val code = pairingCode
+        if (url.isNullOrBlank() || code.isNullOrBlank()) {
+            disconnect()
+            notifyStatus(false, "Disconnected — check the relay URL and pairing code, then tap Connect")
+            return
+        }
+        connector(url, code)
     }
 
     /** A session that had opened is over — reset the backoff only if it was stable. */
@@ -546,8 +573,8 @@ object RelayClient {
      * relay that is merely unreachable (wrong URL, rotated code, server down for
      * the weekend) made an opt-in device run the script every cooldown forever.
      */
-    private fun maybeFireTermuxRevival() {
-        val p = prefs ?: return
+    private fun maybeFireTermuxRevival(): String? {
+        val p = prefs ?: return null
         val enabled = p.getBoolean(KEY_REVIVAL_ENABLED, false)
         val failures = p.getInt(KEY_FAILURES, 0)
         val fires = p.getInt(KEY_FIRES, 0)
@@ -568,7 +595,7 @@ object RelayClient {
                     .putInt(KEY_FIRES, fires + 1)
                     .putLong(KEY_LAST_FIRE, now)
                     .apply()
-                fireTermuxRestart(fires + 1)
+                return fireTermuxRestart(fires + 1)
             }
             is RevivalPolicy.Decision.Exhausted -> {
                 if (!exhaustedNotified) {
@@ -578,14 +605,11 @@ object RelayClient {
                         "Revival watchdog spent its $WATCHDOG_MAX_FIRES-fire budget; " +
                             "it will not fire again until a connection succeeds",
                     )
-                    notifyStatus(
-                        false,
-                        "Revival stopped after $WATCHDOG_MAX_FIRES attempts — check the server URL " +
-                            "and pairing code, then tap Connect",
-                    )
+                    return "Revival stopped after $WATCHDOG_MAX_FIRES attempts — check the server URL and pairing code"
                 }
             }
         }
+        return null
     }
 
     /**
@@ -603,25 +627,17 @@ object RelayClient {
             putExtra(EXTRA_RUN_COMMAND_SESSION_ACTION, 0)
         }
 
-    private fun fireTermuxRestart(fireNumber: Int) {
-        val ctx = appContext ?: return
-        try {
+    private fun fireTermuxRestart(fireNumber: Int): String? {
+        val ctx = appContext ?: return null
+        return try {
             ctx.startService(termuxRevivalIntent())
             Log.i(TAG, "Termux revival: RUN_COMMAND fired (attempt $fireNumber/$WATCHDOG_MAX_FIRES)")
-            notifyStatus(
-                false,
-                "Stack unreachable — firing Termux revival ($fireNumber/$WATCHDOG_MAX_FIRES)…",
-            )
-            // The watchdog fired but the app itself must keep trying to
-            // reconnect: without this the relay stays dark even after a
-            // successful revival (review point: "fires but never reconnects").
             reconnectDelayed()
-        } catch (e: SecurityException) {
-            Log.e(TAG, "Termux revival BLOCKED: RUN_COMMAND permission missing", e)
-            notifyStatus(false, "Revival blocked — allow Termux RUN_COMMAND (Termux > Allow external apps)")
+            "Stack unreachable — firing Termux revival ($fireNumber/$WATCHDOG_MAX_FIRES)"
+        } catch (_: SecurityException) {
+            "Revival blocked — allow Termux RUN_COMMAND (Termux > Allow external apps)"
         } catch (e: Exception) {
-            Log.e(TAG, "Termux revival intent failed", e)
-            notifyStatus(false, "Revival failed: ${e.message?.take(80) ?: "unknown error"}")
+            "Revival failed: ${e.javaClass.simpleName}"
         }
     }
 

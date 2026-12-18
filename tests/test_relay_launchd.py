@@ -1,3 +1,4 @@
+import errno
 import os
 import plistlib
 import secrets
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -34,6 +36,43 @@ def test_unstable_venv_is_rejected_before_unloading(tmp_path, monkeypatch, folde
     monkeypatch.setattr(sys, "executable", str(python))
     with pytest.raises(SystemExit, match="stable Python"):
         agent.check_interpreter()
+
+
+def test_bootout_in_progress_waits_until_unloaded(monkeypatch):
+    states = Mock(side_effect=["running", "waiting", "unloaded"])
+    command = Mock(return_value=Mock(returncode=errno.EINPROGRESS))
+    monkeypatch.setattr(agent, "status", states)
+    monkeypatch.setattr(agent, "launchctl", command)
+    monkeypatch.setattr(agent.time, "sleep", lambda _: None)
+    agent.unload()
+    assert states.call_count == 3
+    command.assert_called_once_with("bootout", f"{agent.DOMAIN}/{agent.LABEL}")
+
+
+def test_stuck_bootout_is_bounded(monkeypatch):
+    monkeypatch.setattr(agent, "status", lambda: "waiting")
+    monkeypatch.setattr(agent, "launchctl", Mock(return_value=Mock(returncode=0)))
+    with pytest.raises(SystemExit, match="Timed out unloading"):
+        agent.unload(timeout=0)
+
+
+def test_startup_record_is_private_redacted_and_matches_job_pid(tmp_path, monkeypatch):
+    log = tmp_path / "startup.log"
+    monkeypatch.setattr(agent, "APP", tmp_path)
+    monkeypatch.setattr(agent, "STARTUP", log)
+    error = RuntimeError(secrets.token_hex(12))
+    error.__cause__ = OSError(errno.EADDRINUSE, secrets.token_hex(12))
+    agent.write_startup(f"error {agent.startup_error(error)}")
+    assert log.stat().st_mode & 0o777 == 0o600
+    assert log.read_text().strip() == "error Address already in use"
+    with pytest.raises(SystemExit, match="startup failed"):
+        agent.wait_for_listener()
+    agent.write_startup("ready 123")
+    command = Mock(side_effect=[Mock(stdout="pid = 1234"), Mock(stdout="pid = 123")])
+    monkeypatch.setattr(agent, "launchctl", command)
+    monkeypatch.setattr(agent.time, "sleep", lambda _: None)
+    agent.wait_for_listener()
+    assert command.call_count == 2
 
 
 @pytest.mark.skipif(
@@ -74,7 +113,27 @@ def test_launchd_restart(tmp_path):
         pytest.fail("Unexpected listener state")
 
     try:
-        execute("install")
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", port))
+            occupied.listen()
+            with pytest.raises(subprocess.CalledProcessError):
+                execute("install")
+            log = tmp_path / "Library/Application Support" / label / "startup.log"
+            assert log.read_text().strip() == "error Address already in use"
+        config = env.read_text()
+        env.write_text(
+            config
+            + "ANDROID_RELAY_CERT=/missing/cert\nANDROID_RELAY_KEY=/missing/key\n"
+        )
+        with pytest.raises(subprocess.CalledProcessError):
+            execute("install")
+        assert "TLS" in log.read_text()
+        env.write_text(config)
+        assert execute("install") == "running"
+        wait_listener(True)
+        first = log.read_text()
+        assert execute("install") == "running"
+        assert log.read_text() != first
         wait_listener(True)
         assert execute("status") == "running"
         assert (

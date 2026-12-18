@@ -11,14 +11,17 @@ No sudo. The default bind remains localhost. Use TLS for remote connections.
 """
 
 import argparse
+import errno
 import logging
 import os
 import plistlib
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -28,6 +31,7 @@ DOMAIN = f"gui/{os.getuid()}"
 AGENT = HOME / "Library/LaunchAgents" / f"{LABEL}.plist"
 APP = HOME / "Library/Application Support" / LABEL
 SCRIPT = Path(__file__).resolve()
+STARTUP = APP / "startup.log"
 
 
 def configuration():
@@ -64,12 +68,64 @@ def status():
     result = launchctl("print", f"{DOMAIN}/{LABEL}")
     if result.returncode:
         return "unloaded"
-    return "running" if "state = running" in result.stdout else "waiting"
+    running = any(
+        line.strip() == "state = running" for line in result.stdout.splitlines()
+    )
+    return "running" if running else "waiting"
 
 
-def unload():
-    if status() != "unloaded" and launchctl("bootout", f"{DOMAIN}/{LABEL}").returncode:
-        raise SystemExit("Could not unload relay")
+def unload(timeout=12):
+    if status() == "unloaded":
+        return
+    # bootout can return EINPROGRESS while launchd waits for the old process.
+    # The job disappearing is authoritative, even if bootout raced another stop.
+    result = launchctl("bootout", f"{DOMAIN}/{LABEL}")
+    deadline = time.monotonic() + timeout
+    while status() != "unloaded":
+        if time.monotonic() >= deadline:
+            raise SystemExit(
+                f"Timed out unloading relay (bootout exit {result.returncode})"
+            )
+        time.sleep(0.2)
+
+
+def write_startup(message):
+    # Publish a complete record with mode 0600. Never copy exception text,
+    # bind addresses, credentials or certificate paths into this file.
+    with NamedTemporaryFile(mode="w", dir=APP, delete=False) as out:
+        out.write(message + "\n")
+    os.replace(out.name, STARTUP)
+
+
+def startup_error(exc):
+    cause = exc.__cause__ or exc
+    if isinstance(cause, ssl.SSLError):
+        return "TLS certificate or key error"
+    if isinstance(cause, OSError) and cause.errno == errno.EADDRINUSE:
+        return "Address already in use"
+    if isinstance(cause, OSError) and cause.errno in (errno.ENOENT, errno.EACCES):
+        return "Missing or inaccessible file. Check TLS configuration"
+    return type(cause).__name__
+
+
+def wait_for_listener(timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if STARTUP.exists():
+            record = STARTUP.read_text().strip()
+            if record.startswith("error "):
+                raise SystemExit(f"Relay startup failed. See {STARTUP}")
+            if record.startswith("ready "):
+                result = launchctl("print", f"{DOMAIN}/{LABEL}")
+                if any(
+                    line.strip() == f"pid = {record[6:]}"
+                    for line in result.stdout.splitlines()
+                ):
+                    return
+        time.sleep(0.2)
+    raise SystemExit(
+        f"Relay did not confirm startup. Check the Python environment and {STARTUP}"
+    )
 
 
 def check_interpreter():
@@ -99,6 +155,7 @@ def install():
     APP.mkdir(mode=0o700, parents=True, exist_ok=True)
     AGENT.parent.mkdir(parents=True, exist_ok=True)
     unload()
+    STARTUP.unlink(missing_ok=True)
     # A checkout may be a temporary worktree, or on an unmounted volume at login.
     for source in (SCRIPT, SCRIPT.parents[1] / "tools/android_relay.py"):
         shutil.copyfile(source, APP / source.name)
@@ -106,21 +163,37 @@ def install():
         plistlib.dump(configuration(), out)
     os.replace(out.name, AGENT)
     if launchctl("bootstrap", DOMAIN, str(AGENT)).returncode:
-        raise SystemExit("Could not bootstrap relay. Run from a macOS GUI session.")
+        raise SystemExit(
+            "Could not bootstrap relay. Check launchctl and the GUI session."
+        )
+    wait_for_listener()
 
 
 def run():
     logging.disable(logging.CRITICAL)
     sys.path.insert(0, str(SCRIPT.parent))
-    import android_relay as relay
-
-    credential = relay._env_file_vars().get("ANDROID_BRIDGE_TOKEN")
-    if not credential:
-        raise SystemExit(1)
     stopped = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stopped.set())
-    relay.start_relay(pairing_code=credential)
+    try:
+        import android_relay as relay
+
+        config = relay._env_file_vars()
+        credential = config.get("ANDROID_BRIDGE_TOKEN")
+        if not credential:
+            write_startup("error Missing relay credential")
+            raise SystemExit(1)
+        if bool(config.get("ANDROID_RELAY_CERT")) != bool(
+            config.get("ANDROID_RELAY_KEY")
+        ):
+            write_startup("error Incomplete TLS configuration")
+            raise SystemExit(1)
+        # start_relay waits for TCPSite.start and raises on bind or TLS errors.
+        relay.start_relay(pairing_code=credential)
+        write_startup(f"ready {os.getpid()}")
+    except Exception as exc:  # noqa: BLE001 -- isolate arbitrary dependency errors without logging their contents
+        write_startup(f"error {startup_error(exc)}")
+        raise SystemExit(1) from None
     while not stopped.wait(15):
         if not relay.is_relay_running():
             raise SystemExit(1)
@@ -141,7 +214,7 @@ def main():
     elif action == "uninstall":
         unload()
         AGENT.unlink(missing_ok=True)
-        for name in (SCRIPT.name, "android_relay.py"):
+        for name in (SCRIPT.name, "android_relay.py", STARTUP.name):
             (APP / name).unlink(missing_ok=True)
         if APP.exists() and not any(APP.iterdir()):
             APP.rmdir()

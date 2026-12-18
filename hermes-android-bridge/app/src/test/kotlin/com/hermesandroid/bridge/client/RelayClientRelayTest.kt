@@ -384,10 +384,17 @@ class RelayClientRelayTest {
 
         // The relay drops the session well inside the 60s stability bar, so
         // this close must NOT refill the reconnect budget.
-        relay1.socket?.close(1000, "relay restarting")
+        ShadowLog.clear()
+        relay1.socket?.close(1000, "relay restarting $savedCode")
 
         assertTrue("client must open the second attempt", relay2.awaitOpen())
-        awaitStatus("Reconnecting in 1s")
+        val status = awaitStatus("Reconnecting in 1s")
+        assertTrue(status.contains("close 1000") && status.contains("relay restarting"))
+        assertFalse(status.contains(savedCode))
+        val errors = ShadowLog.getLogsForTag("RelayClient").filter { it.type == android.util.Log.ERROR }
+        assertEquals(1, errors.size)
+        assertFalse(errors.single().msg.contains(savedCode))
+        assertNull(errors.single().throwable)
         assertEquals("exactly one backoff step must be consumed", listOf(1000L), backoffs.toList())
         awaitCondition("client must report itself connected after reconnecting") { RelayClient.isConnected }
     }
@@ -452,7 +459,10 @@ class RelayClientRelayTest {
         RelayClient.backoffDelay = { backoffs += it; gate.await() }
 
         connectToRelay()
-        awaitStatus("Reconnecting in 300s")
+        val status = awaitStatus("Reconnecting in 300s")
+        assertTrue(status.contains("HTTP 401"))
+        assertTrue(status.contains("ProtocolException"))
+        assertTrue(status.contains("Expected HTTP 101"))
         RelayClient.onNetworkAvailable() // Cannot bypass the authentication cooldown.
 
         RelayClient.disconnect() // user-initiated: must cancel that attempt
@@ -462,6 +472,50 @@ class RelayClientRelayTest {
 
         assertEquals("only the initial connection attempt may happen", 1, server.requestCount)
         assertFalse(RelayClient.isConnected)
+    }
+
+    @Test
+    fun `a missing URL during backoff disarms retries with a visible status`() {
+        assertMissingSettingsStopRetry { RelayClient.serverUrl = null }
+    }
+
+    @Test
+    fun `a missing credential during backoff disarms retries with a visible status`() {
+        assertMissingSettingsStopRetry { resetPairingManager() }
+    }
+
+    private fun assertMissingSettingsStopRetry(removeSetting: () -> Unit) {
+        val gate = CompletableDeferred<Unit>()
+        RelayClient.backoffDelay = { gate.await() }
+        server.enqueue(MockResponse().setResponseCode(503))
+        connectToRelay()
+        awaitStatus("Reconnecting in 1s")
+        removeSetting()
+        gate.complete(Unit)
+        awaitStatus("Disconnected — check the relay URL")
+        assertFalse(RelayClient.connectionWanted)
+        RelayClient.onNetworkAvailable()
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `watchdog notice and failure survive in the same retry status`() {
+        val prefs = RuntimeEnvironment.getApplication().getSharedPreferences("hermes_bridge_prefs", 0)
+        prefs.edit().putBoolean("termux_revival_enabled", true).putInt("watchdog_fires", 3).apply()
+        val gate = CompletableDeferred<Unit>()
+        RelayClient.backoffDelay = { if (server.requestCount >= 6) gate.await() }
+        repeat(6) { server.enqueue(MockResponse().setResponseCode(503)) }
+        ShadowLog.clear()
+        try {
+            connectToRelay()
+            val status = awaitStatus("Revival stopped after 3 attempts")
+            assertTrue(status.contains("HTTP 503") && status.contains("Reconnecting in"))
+            assertEquals(status, statuses.last().second)
+            assertEquals(6, ShadowLog.getLogsForTag("RelayClient").count { it.type == android.util.Log.ERROR })
+        } finally {
+            RelayClient.disconnect()
+            prefs.edit().remove("termux_revival_enabled").remove("watchdog_fires").apply()
+        }
     }
 
     @Test
