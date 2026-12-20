@@ -73,9 +73,15 @@ already set, in either the environment or the file.
 - `8765` — phone's Ktor HTTP server (direct dev). Fixed: `BridgeApplication` calls `BridgeServer.start(port = 8765)` and nothing overrides it.
 - `8766` — relay (WebSocket + HTTP bridge), overridable with `ANDROID_RELAY_PORT`. Also the default port the app appends when the entered server address has none.
 
+## macOS relay
+
+See [LaunchAgent installation and recovery](launchd.md) for an optional standalone relay that starts at login.
+
 ## On-device settings (not environment)
 
-- **Termux Auto-Revival** (app switch, default OFF, persisted as `termux_revival_enabled`): after 3 exhausted reconnect cycles the bridge fires a Termux `RUN_COMMAND` intent to restart the stack, at most once per 10 minutes and **at most 3 times in total**. The budget is refilled only by a connection that actually opens, so a relay that is merely unreachable — wrong URL, rotated pairing code, server down for the weekend — cannot make the device run a script forever. When the budget is spent the status line says so once; tapping **Connect** re-arms the notice but not the budget. An HTTP 401/403 does not count as a revival failure at all, because restarting Termux cannot fix a credential problem.
+- **Connect** saves the relay URL and enables automatic connection on app startup. A failed connection schedules one retry at a time, indefinitely. The delay starts at one second and grows exponentially with jitter up to five minutes. A session lasting at least one minute resets the backoff. A newly available default network wakes a pending retry, except for HTTP 401, 403 and 429 responses, which wait five minutes.
+- **Disconnect** cancels pending retries, including Termux recovery, and keeps automatic connection off across restarts until you tap **Connect**. Missing connection settings also stop retries and prompt you to check the URL and pairing code.
+- **Termux Auto-Revival** defaults to OFF (`termux_revival_enabled`). When enabled, the bridge checks the watchdog every sixth failure in the backoff sequence. An HTTP 401, 403 or 429 at that checkpoint skips the check. After three qualifying checks it requests a stack restart via Termux `RUN_COMMAND` and retries about 30 seconds later. Restarts are limited to one per ten minutes and three before a successful connection. Only opening a connection restores this allowance. When the limit is reached, ordinary relay retries continue.
   - **Script path** — `RelayClient.DEFAULT_REVIVAL_SCRIPT`, `/data/data/com.termux/files/home/.termux/boot/start-hermes.sh`. Not configurable and there is no UI for it, so **leave the switch off unless you have created that exact file**. It must be an absolute path inside Termux's own home, and executable. Because it lives in `.termux/boot/`, Termux also runs it at its own startup.
   - **Termux setting** — Termux > Settings > *Allow external apps* must be enabled, or `startService` throws `SecurityException` and the app shows "Revival blocked — allow Termux RUN_COMMAND". The manifest declares `com.termux.permission.RUN_COMMAND` for every install; the permission alone is not sufficient.
   - The status line carries the attempt count (`firing Termux revival (2/3)`).

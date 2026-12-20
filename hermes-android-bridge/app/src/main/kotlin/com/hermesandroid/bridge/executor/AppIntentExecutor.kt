@@ -155,6 +155,47 @@ internal object AppIntentExecutor {
         }
     }
 
+    /**
+     * Open a TikTok link in the TikTok app itself.
+     *
+     * Narrow on purpose: only HTTPS URLs under the two TikTok hosts we link to
+     * are accepted, and the VIEW intent is pinned to the TikTok package so the
+     * link can never fall through to a browser (the browser lands on TikTok
+     * web's login wall and stops a comment run). Everything else is refused
+     * before startActivity, and this does not widen the general /intent route.
+     */
+    fun openUrl(url: String): ActionResult {
+        val service = BridgeAccessibilityService.instance
+            ?: return ActionResult(false, "Accessibility service not running")
+        val normalized = url.trim()
+        val allowedPrefixes = listOf(
+            "https://www.tiktok.com/",
+            "https://vm.tiktok.com/"
+        )
+        if (normalized.isEmpty() || normalized.any { it.isWhitespace() || it.isISOControl() }) {
+            return ActionResult(false, "URL is empty or contains whitespace")
+        }
+        if (allowedPrefixes.none { normalized.startsWith(it) }) {
+            return ActionResult(false, "Only https://www.tiktok.com/ and https://vm.tiktok.com/ URLs are allowed")
+        }
+        val uri = android.net.Uri.parse(normalized)
+        if (uri.scheme != "https" || uri.userInfo != null ||
+            uri.host?.lowercase() !in setOf("www.tiktok.com", "vm.tiktok.com")
+        ) {
+            return ActionResult(false, "Only https://www.tiktok.com/ and https://vm.tiktok.com/ URLs are allowed")
+        }
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            setPackage(TIKTOK_PACKAGE)
+        }
+        return try {
+            service.startActivity(intent)
+            ActionResult(true, "Opening TikTok URL")
+        } catch (e: Exception) {
+            ActionResult(false, "TikTok open failed: ${e.message}")
+        }
+    }
+
     fun sendBroadcast(action: String, extras: Map<String, String>? = null): ActionResult {
         val service = BridgeAccessibilityService.instance
             ?: return ActionResult(false, "Accessibility service not running")
@@ -192,4 +233,7 @@ internal object AppIntentExecutor {
             ActionResult(false, "Broadcast failed: ${e.message}")
         }
     }
+
+    private const val TIKTOK_PACKAGE = "com.zhiliaoapp.musically"
+
 }

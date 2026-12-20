@@ -474,6 +474,7 @@ _ROUTES = {
 "/call":          "POST",
 "/media":         "POST",
 "/intent":        "POST",
+"/open_url":      "POST",
 "/broadcast":     "POST",
 "/speak":         "POST",
 "/stop_speaking": "POST",

@@ -14,6 +14,7 @@ on:
     branches: [main, master]
     paths:
       - 'tools/**'
+      - 'contrib/relay_launchd.py'
       - 'tests/**'
       - 'hermes-android-plugin/**'
       - 'pyproject.toml'
@@ -31,6 +32,7 @@ on:
   pull_request:
     paths:
       - 'tools/**'
+      - 'contrib/relay_launchd.py'
       - 'tests/**'
       - 'hermes-android-plugin/**'
       - 'pyproject.toml'

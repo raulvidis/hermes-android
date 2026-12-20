@@ -955,6 +955,11 @@ class TestRouteAllowlist:
 
         assert _ROUTES.get("/battery") == "GET"
 
+    def test_open_url_is_forwarded_as_a_post(self):
+        from tools.android_relay import _ROUTES
+
+        assert _ROUTES.get("/open_url") == "POST"
+
     def test_the_documented_endpoints_are_exactly_the_allowlist(self):
         """docs/architecture.md and _ROUTES must not drift in either direction.
 
