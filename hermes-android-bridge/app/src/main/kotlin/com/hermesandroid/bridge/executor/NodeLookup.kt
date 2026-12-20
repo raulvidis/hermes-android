@@ -1,6 +1,7 @@
 package com.hermesandroid.bridge.executor
 
 import android.view.accessibility.AccessibilityNodeInfo
+import com.hermesandroid.bridge.model.buildNodeId
 import com.hermesandroid.bridge.service.BridgeAccessibilityService
 
 /**
@@ -43,7 +44,10 @@ internal object NodeLookup {
     ): List<AccessibilityNodeInfo> {
         val r = android.graphics.Rect()
         info.getBoundsInScreen(r)
-        val id = "${info.packageName ?: "?"}_${info.className ?: "?"}_${path}_${r.left}_${r.top}_${r.right}_${r.bottom}"
+        val id = buildNodeId(
+            info.packageName?.toString(), info.className?.toString(), path,
+            r.left, r.top, r.right, r.bottom
+        )
         if (id == targetId) return listOf(info)
         val results = mutableListOf<AccessibilityNodeInfo>()
         for (i in 0 until info.childCount) {

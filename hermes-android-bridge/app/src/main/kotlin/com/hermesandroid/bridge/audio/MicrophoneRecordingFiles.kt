@@ -68,7 +68,10 @@ internal object MicrophoneRecordingFiles {
 
     /** Resolve only generated WAV basenames; paths and traversal sequences are rejected. */
     fun resolve(context: Context, requestedName: String?): File? {
-        if (requestedName.isNullOrBlank()) return latest(context)
+        // Canonical on every branch: Robolectric 4.14 hands out a non-canonical
+        // external-files dir (/var/… vs /private/var/…), so latest() alone would
+        // disagree with the canonicalFile the named branch below returns.
+        if (requestedName.isNullOrBlank()) return latest(context)?.canonicalFile
         if (!safeName.matches(requestedName) || File(requestedName).name != requestedName) return null
 
         val directory = directory(context).canonicalFile

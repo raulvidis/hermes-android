@@ -3,7 +3,7 @@ package com.hermesandroid.bridge.server
 import com.google.gson.JsonObject
 import com.hermesandroid.bridge.executor.ActionExecutor
 import com.hermesandroid.bridge.executor.ScreenReader
-import com.hermesandroid.bridge.model.ScreenNode
+import com.hermesandroid.bridge.model.countAll
 import com.hermesandroid.bridge.service.BridgeAccessibilityService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -25,7 +25,7 @@ internal object ScreenCommands {
         val tree = withContext(Dispatchers.Main) {
             ScreenReader.readCurrentScreen(bounds, systemUi)
         }
-        return mapOf("tree" to tree, "count" to countAllNodes(tree)) to 200
+        return mapOf("tree" to tree, "count" to tree.countAll()) to 200
     }
 
     suspend fun screenshot(): Pair<Any, Int> {
@@ -36,9 +36,11 @@ internal object ScreenCommands {
     }
 
     suspend fun wait(body: JsonObject): Pair<Any, Int> {
-        val text = body.get("text")?.asString
-        val className = body.get("className")?.asString
-        val timeoutMs = CommandDispatcher.clampWaitTimeoutMs(body.get("timeoutMs")?.asInt)
+        val text = body.get("text")?.takeIf { it.isJsonPrimitive }?.asString
+        val className = body.get("className")?.takeIf { it.isJsonPrimitive }?.asString
+        val timeoutMs = CommandDispatcher.clampWaitTimeoutMs(
+            body.get("timeoutMs")?.takeIf { it.isJsonPrimitive }?.asInt
+        )
         val result = withContext(Dispatchers.Main) {
             ActionExecutor.waitForElement(text, className, timeoutMs)
         }
@@ -101,11 +103,4 @@ internal object ScreenCommands {
         return result to 200
     }
 
-    private fun countAllNodes(nodes: List<ScreenNode>): Int {
-        var count = 0
-        for (node in nodes) {
-            count += 1 + countAllNodes(node.children)
-        }
-        return count
-    }
 }

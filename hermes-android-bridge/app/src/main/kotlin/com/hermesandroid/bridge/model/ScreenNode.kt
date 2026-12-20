@@ -51,3 +51,24 @@ data class ActionResult(
     val message: String = "",
     val data: Any? = null
 )
+
+/**
+ * Single construction site for accessibility node IDs (finding #17).
+ *
+ * Format: package_class_path_l_t_r_b. IDs are valid for ONE snapshot only:
+ * any scroll, resize, or sibling insertion renumbers paths and moves bounds
+ * (finding #47 documents this instead of claiming stability). Clients must
+ * re-read the screen before reusing an ID.
+ */
+fun buildNodeId(
+    packageName: String?,
+    className: String?,
+    path: String,
+    left: Int,
+    top: Int,
+    right: Int,
+    bottom: Int
+): String = "${packageName ?: "?"}_${className ?: "?"}_${path}_${left}_${top}_${right}_${bottom}"
+
+/** Single recursive node counter (finding #17 — replaces three copies). */
+fun List<ScreenNode>.countAll(): Int = sumOf { 1 + it.children.countAll() }

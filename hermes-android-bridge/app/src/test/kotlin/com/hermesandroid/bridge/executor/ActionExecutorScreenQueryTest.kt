@@ -145,7 +145,12 @@ class ActionExecutorScreenQueryTest {
 
     @Test
     fun `waitForElement returns the matching node`() = bridgeTest {
+        // Finding #20: waitForElement polls with a light search first, so
+        // the search hit is stubbed as well as the full tree it triggers.
         val target = node("n1", "Hello")
+        every { ScreenReader.searchNodes("Hello", null, null, 1) } returns listOf(
+            mapOf("nodeId" to "n1")
+        )
         every { ScreenReader.readCurrentScreen(false) } returns listOf(target)
 
         val result = ActionExecutor.waitForElement(text = "Hello")

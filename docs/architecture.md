@@ -55,8 +55,8 @@ Runs two network endpoints simultaneously:
 Key classes (`app/src/main/kotlin/com/hermesandroid/bridge/`):
 - `server/CommandDispatcher.kt` — single source of truth for every command; both transports call `dispatch(method, path, params, body, authenticated)`. It owns the error contract, the `batteryContext`/`smsSender` test seams, the RES-1 clamps and the complete 40-entry `(method, path)` routing table, so a route cannot be added to one transport and forgotten in the other. Only `/ping` and the 404 arm carry behaviour inline; the rest delegate to `server/ScreenCommands.kt`, `InputCommands.kt`, `AppIntentCommands.kt`, `DeviceCommands.kt`, `NotificationCommands.kt` and `MediaCommands.kt`, one internal object per endpoint domain.
 - `server/BridgeRouter.kt` — thin Ktor adapter: parses method/path/params/body, serves `/mic_file` as a WAV download, hands the rest to the dispatcher.
-- `server/BridgeServer.kt` — Netty on `0.0.0.0:8765`; Bearer-token interceptor for every path except `/ping`, plus the per-IP `AuthRateLimiter`.
-- `auth/PairingManager.kt` — 6-char code gen/validate (excludes confusable 0/O/1/I); persisted; constant-time compare.
+- `server/BridgeServer.kt` — Netty on `0.0.0.0:8765`, started only behind the in-app dev toggle (off by default); Bearer-token interceptor for every path except `/ping`, plus the per-IP `AuthRateLimiter`.
+- `auth/PairingManager.kt` — 12-char code gen/validate (excludes confusable 0/O/1/I; legacy 6-char codes still validate); persisted; constant-time compare.
 - `client/RelayClient.kt` — outbound WebSocket; auto-reconnect with exponential backoff.
 - `client/RevivalPolicy.kt` — pure gate/counter/cooldown/fire-budget behind the opt-in Termux revival watchdog; an auth failure (401/403) does not count, and the budget is re-armed only by a session that opens.
 - `service/BridgeAccessibilityService.kt` — singleton AccessibilityService; reads UI tree on demand.
@@ -88,7 +88,7 @@ A route that throws answers `{"error": "<exception class>"}` at `500` on **both*
 
 The relay adds its own statuses before the phone is ever reached: `401` (missing or wrong Bearer token), `429` (IP blocked by the auth throttle), `503` (no phone connected), `502` (send failed or the phone connection dropped) and `504` (no reply within `_RESPONSE_TIMEOUT`, 30s). aiohttp answers `404`/`405` for a path or method that is not in `_ROUTES`.
 
-The bridge's Ktor layer has no exception mapping, so an exception thrown inside a handler surfaces as a non-JSON `500` over HTTP while the relay path converts it to `{"error": …}` with status `500` — see `docs/refactor/2026-09-29-commit-review.md` (L1).
+The bridge's Ktor layer has no exception mapping, so an exception thrown inside a handler surfaces as a non-JSON `500` over HTTP while the relay path converts it to `{"error": …}` with status `500`.
 
 ## Tools
 

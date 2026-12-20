@@ -586,7 +586,30 @@ class TestAndroidSetup:
         assert result["phone_connected"] is False
         assert result["server_address"] == f"ws://{FAKE_IP}:8766"
         assert FAKE_IP in result["user_instructions"]
-        assert "PA2RCDE" in result["user_instructions"]
+        # Finding #39: the code the user just read from the app is not
+        # echoed back through the agent transcript.
+        assert "PA2RCDE" not in result["user_instructions"]
+
+    def test_localhost_bind_adds_a_reachability_note_for_a_public_address(
+        self, tool_mod, monkeypatch
+    ):
+        # Finding #5: a localhost-bound relay is unreachable at the printed
+        # public address — setup must say a proxy or ANDROID_RELAY_HOST is
+        # required instead of letting first-run remote setup fail silently.
+        # The note goes to the human instructions; server_address_note stays
+        # the TLS key its tests pin.
+        monkeypatch.delenv("ANDROID_RELAY_HOST", raising=False)
+        result = as_json(tool_mod.android_setup("PA2RCDE"))
+
+        assert "localhost-only" in result["user_instructions"]
+        assert "ANDROID_RELAY_HOST" in result["user_instructions"]
+
+    def test_reachable_bind_needs_no_reachability_note(self, tool_mod, monkeypatch):
+        # Finding #5: no warning when the relay binds where the phone dials.
+        monkeypatch.setenv("ANDROID_RELAY_HOST", FAKE_IP)
+        result = as_json(tool_mod.android_setup("PA2RCDE"))
+
+        assert "localhost-only" not in result["user_instructions"]
 
     # ── TRANS-1: the printed address must carry a scheme the app can dial ─────
     #
@@ -1277,7 +1300,9 @@ class TestBridgeTlsVerification:
                 category=InsecureRequestWarning,
                 message=tool_mod._LOOPBACK_INSECURE_REQUEST_MESSAGE,
             )
-            warnings.warn(self._urllib3_message(host), InsecureRequestWarning)
+            warnings.warn(
+                self._urllib3_message(host), InsecureRequestWarning, stacklevel=2
+            )
         return not caught
 
     def test_a_public_https_bridge_stays_fully_verified(self, tool_mod, monkeypatch, bridge):

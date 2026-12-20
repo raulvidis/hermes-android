@@ -16,6 +16,7 @@ The plugin directory name contains dashes, so it cannot be imported normally;
 relative imports inside it working.
 """
 
+import contextlib
 import importlib
 import importlib.util
 import json
@@ -88,9 +89,15 @@ def reset_tool_module(module):
 
     ``_ENV_FILE_CACHE`` memoises the parsed ``~/.hermes/.env`` for the life of
     the process; without this reset a test that points HERMES_HOME somewhere
-    would silently keep serving the previous test's values.
+    would silently keep serving the previous test's values. ``_ping_cache``
+    memoises the last /ping for 5 s (finding #50); without this reset a test
+    that answers /ping differently would read the previous test's verdict.
     """
     module._ENV_FILE_CACHE = None
+    if hasattr(module, "_ping_cache"):
+        module._ping_cache = {"at": 0.0, "result": False}
+    if hasattr(module, "_public_ip_cache"):
+        module._public_ip_cache = None
 
 
 def relay_module_for(tool_module):
@@ -311,9 +318,8 @@ def collect_media_paths(results):
 def remove_paths(paths):
     """Delete temp files a test caused the toolset to create."""
     for path in paths:
-        try:
+        with contextlib.suppress(OSError):
             Path(path).unlink()
-        except OSError:
             pass
 
 
@@ -356,8 +362,7 @@ class StubStreamResponse:
         return False
 
     def iter_content(self, chunk_size=None):
-        for chunk in self._chunks:
-            yield chunk
+        yield from self._chunks
         if self._iter_error is not None:
             raise self._iter_error
 

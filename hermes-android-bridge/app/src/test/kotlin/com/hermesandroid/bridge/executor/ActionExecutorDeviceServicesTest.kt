@@ -257,6 +257,81 @@ class ActionExecutorDeviceServicesTest {
     }
 
     @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `searchContacts issues a single phone-table query`() {
+        // Finding #24: one query on Phone.CONTENT_URI, not one filter query
+        // plus one phone query per contact. The fake resolver records every
+        // query URI; one contact row must mean exactly one query total.
+        every { mockService.checkSelfPermission(any()) } returns PackageManager.PERMISSION_GRANTED
+        val queriedUris = mutableListOf<android.net.Uri>()
+        val cursor = android.database.MatrixCursor(
+            arrayOf("contact_id", "display_name", "data1")
+        ).apply { addRow(arrayOf("42", "Jo", "+1555")) }
+        every {
+            mockService.contentResolver.query(any(), any(), any(), any(), any())
+        } answers {
+            queriedUris.add(firstArg())
+            cursor
+        }
+
+        val result = ActionExecutor.searchContacts("jo")
+
+        assertTrue("expected success — got: ${result.message}", result.success)
+        assertEquals(1, queriedUris.size)
+        assertEquals("content://com.android.contacts/data/phones", queriedUris.single().toString())
+        val data = result.data as Map<String, Any?>
+        assertEquals(1, data["count"])
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `location flags a stale fix instead of presenting it as current`() {
+        // Finding #21: a hours-old last-known fix must not be reported as
+        // the current position without saying so.
+        every { mockService.checkSelfPermission(any()) } returns PackageManager.PERMISSION_GRANTED
+        val stale = Location("gps").apply {
+            latitude = 37.5
+            longitude = -122.1
+            accuracy = 10f
+            altitude = 5.0
+            time = System.currentTimeMillis() - 60L * 60L * 1000L
+        }
+        val lm = mockk<LocationManager>()
+        every { lm.getProviders(true) } returns listOf("gps")
+        every { lm.getLastKnownLocation("gps") } returns stale
+        every { mockService.getSystemService(Context.LOCATION_SERVICE) } returns lm
+
+        val result = ActionExecutor.location()
+
+        assertTrue("expected success — got: ${result.message}", result.success)
+        val data = result.data as Map<String, Any?>
+        assertEquals(true, data["stale"])
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun `location marks a fresh fix as not stale`() {
+        every { mockService.checkSelfPermission(any()) } returns PackageManager.PERMISSION_GRANTED
+        val fresh = Location("gps").apply {
+            latitude = 37.5
+            longitude = -122.1
+            accuracy = 10f
+            altitude = 5.0
+            time = System.currentTimeMillis()
+        }
+        val lm = mockk<LocationManager>()
+        every { lm.getProviders(true) } returns listOf("gps")
+        every { lm.getLastKnownLocation("gps") } returns fresh
+        every { mockService.getSystemService(Context.LOCATION_SERVICE) } returns lm
+
+        val result = ActionExecutor.location()
+
+        assertTrue("expected success — got: ${result.message}", result.success)
+        val data = result.data as Map<String, Any?>
+        assertEquals(false, data["stale"])
+    }
+
+    @Test
     fun `speak reports TTS unavailable without the service`() = bridgeTest {
         every { BridgeAccessibilityService.instance } returns null
 

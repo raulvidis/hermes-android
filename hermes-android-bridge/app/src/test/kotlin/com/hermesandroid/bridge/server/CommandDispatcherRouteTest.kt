@@ -114,7 +114,13 @@ class CommandDispatcherRouteTest {
 
     @Test
     fun `tap without the accessibility service returns the failure result`() = bridgeTest {
-        val (rawResult, status) = dispatch("POST", "/tap")
+        // Finding #18: coordinates pass validation, so routing reaches the
+        // executor — which reports the missing service as a 200 failure.
+        val body = JsonObject().apply {
+            addProperty("x", 100)
+            addProperty("y", 200)
+        }
+        val (rawResult, status) = dispatch("POST", "/tap", body = body)
 
         assertEquals(200, status)
         val result = rawResult as ActionResult

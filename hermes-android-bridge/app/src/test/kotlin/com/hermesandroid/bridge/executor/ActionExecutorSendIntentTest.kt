@@ -165,6 +165,17 @@ class ActionExecutorSendIntentTest {
     }
 
     @Test
+    fun `sendIntent blocks a listed settings action through the prefix rule`() {
+        // Finding #12: the ~20 android.settings.* entries that used to sit
+        // in blockedIntents are dead — the prefix rule catches them. This
+        // pins the path they now take, not just the verdict.
+        val result = ActionExecutor.sendIntent(action = "android.settings.WIFI_SETTINGS")
+        assertFalse(result.success)
+        assertTrue(result.message.contains("settings/provider actions are not allowed"))
+        verify(exactly = 0) { mockService.startActivity(any()) }
+    }
+
+    @Test
     fun `sendIntent blocks provider action prefix`() {
         val result = ActionExecutor.sendIntent(action = "android.provider.action.SOME_ACTION")
         assertFalse(result.success)
