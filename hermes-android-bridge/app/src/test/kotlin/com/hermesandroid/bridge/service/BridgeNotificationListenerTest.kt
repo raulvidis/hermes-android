@@ -305,9 +305,12 @@ class BridgeNotificationListenerTest {
 
         listener.onNotificationPosted(sbn(id = 5, text = "updated"))
 
-        val visible = NotificationStore.getAll(10, includeRemoved = true)
-        assertEquals(2, visible.size)
-        assertEquals("updated", visible.first().text)
+        assertEquals("updated", NotificationStore.getAll(10).single().text)
+        // Keys are unique in the store: the repost replaces the dismissed copy
+        // rather than sitting beside it.
+        val all = NotificationStore.getAll(10, includeRemoved = true)
+        assertEquals(1, all.size)
+        assertEquals(null, all.single().removedAt)
     }
 
     @Test
