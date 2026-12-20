@@ -1,25 +1,27 @@
-import pytest
 import threading
 import time
+
+import pytest
+
 from tools.android_relay import (
-    start_relay,
-    stop_relay,
-    is_relay_running,
-    is_phone_connected,
-    get_relay_url,
-    set_pairing_code,
-    _auth_is_blocked,
-    _auth_record_failure,
-    _auth_lock,
+    _AUTH_MAX_ATTEMPTS,
+    _SENSITIVE_BODY_KEYS,
     _auth_blocked,
     _auth_failures,
-    _AUTH_MAX_ATTEMPTS,
-    _mask_token,
-    _safe_body_repr,
-    _SENSITIVE_BODY_KEYS,
-    _decode_stream_frame,
+    _auth_is_blocked,
+    _auth_lock,
+    _auth_record_failure,
     _cleanup_phone,
+    _decode_stream_frame,
+    _mask_token,
     _RelayState,
+    _safe_body_repr,
+    get_relay_url,
+    is_phone_connected,
+    is_relay_running,
+    set_pairing_code,
+    start_relay,
+    stop_relay,
 )
 
 
@@ -79,10 +81,26 @@ class TestRelayLifecycle:
     def test_stop_when_not_running(self):
         stop_relay()
 
-    def test_double_start_is_noop(self):
+    def test_double_start_with_same_code_is_noop(self):
+        # Finding #4: only an identical code+port is a no-op.
         start_relay(pairing_code="TEST01", port=19877)
-        start_relay(pairing_code="TEST02", port=19877)
+        start_relay(pairing_code="TEST01", port=19877)
         assert is_relay_running()
+        import tools.android_relay as relay_mod
+
+        assert relay_mod._relay_instance.pairing_code == "TEST01"
+        stop_relay()
+
+    def test_restart_with_new_code_updates_the_live_relay(self):
+        # Finding #4 (with #36): a re-setup with a new code on the same
+        # port must take effect — the old test only asserted the relay was
+        # still running, never which code it expected.
+        start_relay(pairing_code="TEST01", port=19879)
+        start_relay(pairing_code="TEST02", port=19879)
+        assert is_relay_running()
+        import tools.android_relay as relay_mod
+
+        assert relay_mod._relay_instance.pairing_code == "TEST02"
         stop_relay()
 
     def test_is_phone_connected_false(self):
@@ -96,10 +114,29 @@ class TestRelayLifecycle:
         assert url is not None
         assert "localhost" in url
 
-    def test_set_pairing_code(self):
-        set_pairing_code("NEPCODE")
+    def test_stop_clears_the_auth_blocklist(self):
+        # Finding #26: blocks lived in module globals, so a stop/start
+        # cycle kept them. A blocked IP must come back clean.
+        import tools.android_relay as relay_mod
+
+        for _ in range(5):
+            relay_mod._auth_record_failure("10.9.9.9")
+        assert relay_mod._auth_is_blocked("10.9.9.9")
+        stop_relay()
+        assert not relay_mod._auth_is_blocked("10.9.9.9")
+        assert relay_mod._auth_failures == {}
+        assert relay_mod._auth_blocked == {}
+
+    def test_set_pairing_code_rotates_the_running_relay(self):
+        # Finding #4 (with #36): rotating the code on a live relay must
+        # change what it expects — calling set_pairing_code before start
+        # is a no-op that asserts nothing, so rotate after starting.
         start_relay(pairing_code="NEPCODE", port=19878)
+        set_pairing_code("NEWC0DE")
         assert is_relay_running()
+        import tools.android_relay as relay_mod
+
+        assert relay_mod._relay_instance.pairing_code == "NEWC0DE"
         stop_relay()
 
 
@@ -111,6 +148,7 @@ class TestStartOnATakenPort:
         start_relay() waiting its full 10 s for a `ready` that never came, then
         report only "Relay failed to start"."""
         import socket
+
         import tools.android_relay as relay_mod
 
         blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -331,6 +369,7 @@ class TestPhoneMessageLogging:
     def _log_messages(self, caplog, raw):
         import asyncio
         import logging
+
         from tools.android_relay import _on_phone_message
 
         state = _RelayState(pairing_code="LOGCDE", port=0)
@@ -371,6 +410,7 @@ class TestWsAuthHeader:
 
     def _try_connect(self, headers=None, query=""):
         import asyncio
+
         import aiohttp
 
         async def attempt():
@@ -444,6 +484,7 @@ class TestMicrophoneBinaryStream:
     def test_wav_is_streamed_from_phone_to_http_client(self):
         import asyncio
         import hashlib
+
         import aiohttp
 
         wav = b"RIFF" + (b"\x01\x02" * 64)
@@ -508,6 +549,7 @@ class TestPhoneReplacement:
 
     def test_new_phone_remains_usable_after_replacing_old_socket(self):
         import asyncio
+
         import aiohttp
 
         start_relay(pairing_code=self.CODE, port=self.PORT)
@@ -566,7 +608,9 @@ class TestUnresponsiveOldPhone:
         socket's close() is replaced with one that hangs until released.
         """
         import asyncio
+
         import aiohttp
+
         import tools.android_relay as relay_mod
 
         start_relay(pairing_code=self.CODE, port=self.PORT)
@@ -636,6 +680,7 @@ class TestMicrophoneBinaryStreamNegative:
 
     def _run_stream_scenario(self, phone_play, expect):
         import asyncio
+
         import aiohttp
 
         start_relay(pairing_code=self.CODE, port=self.PORT)
@@ -919,12 +964,13 @@ class TestRouteAllowlist:
         """
         import pathlib
         import re
+
         from tools.android_relay import _ROUTES
 
         doc = pathlib.Path(__file__).resolve().parent.parent / "docs" / "architecture.md"
         line = next(
-            l for l in doc.read_text(encoding="utf-8").splitlines()
-            if "HTTP bridge endpoints (method per path)" in l
+            text for text in doc.read_text(encoding="utf-8").splitlines()
+            if "HTTP bridge endpoints (method per path)" in text
         )
 
         def paths(section, terminator):
@@ -958,6 +1004,7 @@ class TestRouteAllowlist:
         """
         import pathlib
         import re
+
         from tools.android_relay import _ROUTES
 
         kotlin = (
@@ -1061,14 +1108,18 @@ class TestPairingCodeRotation:
             "is a no-op once the thread is alive"
         )
 
-    def test_start_relay_alone_does_not_rotate_a_running_relay(self):
-        """Pins *why* set_pairing_code is required: start_relay is a no-op."""
+    def test_start_relay_alone_rotates_a_running_relay(self):
+        """Finding #4: a re-setup with a new code on the same port updates
+        the live relay — the old silent no-op kept stale credentials, so
+        android_setup succeeded while the relay still expected the old code.
+        set_pairing_code stays the explicit rotation path (it also drops the
+        old-code session); this covers direct start_relay callers."""
         import tools.android_relay as relay
 
         start_relay(pairing_code=self.OLD, port=self.PORT)
         start_relay(pairing_code=self.NEW, port=self.PORT)
 
-        assert relay._relay_instance.pairing_code == self.OLD
+        assert relay._relay_instance.pairing_code == self.NEW
 
     def test_rotation_closes_the_session_authenticated_with_the_old_code(self):
         import asyncio

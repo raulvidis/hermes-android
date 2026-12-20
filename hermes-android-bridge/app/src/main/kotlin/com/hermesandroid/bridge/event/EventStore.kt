@@ -1,6 +1,7 @@
 package com.hermesandroid.bridge.event
 
 import android.view.accessibility.AccessibilityEvent
+import com.hermesandroid.bridge.model.buildNodeId
 import com.hermesandroid.bridge.security.SensitiveText
 
 data class AccessibilityEventData(
@@ -37,7 +38,10 @@ object EventStore {
                 secretField = SensitiveText.isSecret(src)
                 val r = android.graphics.Rect()
                 src.getBoundsInScreen(r)
-                "${src.packageName ?: "?"}_${src.className ?: "?"}_${r.left}_${r.top}_${r.right}_${r.bottom}"
+                buildNodeId(
+                    src.packageName?.toString(), src.className?.toString(),
+                    "event", r.left, r.top, r.right, r.bottom
+                )
             } finally { src.recycle() }
         }
 

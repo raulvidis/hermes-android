@@ -69,7 +69,7 @@ class _FakeThreading:
         self._never_ready = never_ready
         self.events = []
 
-    def Event(self):  # noqa: N802 - mirrors the threading API
+    def Event(self):
         event = threading.Event()
         if self._never_ready:
             event.wait = lambda timeout=None: False
@@ -125,16 +125,43 @@ class TestStartRelay:
         relay_mod.start_relay(pairing_code="PAIRCODE", port=19555)
         assert self.started_states[0].pairing_code == "PAIRCODE"
 
-    def test_a_second_start_is_a_noop(self, relay_mod, caplog):
+    def test_a_second_start_with_same_code_and_port_is_a_noop(
+        self, relay_mod, caplog
+    ):
+        # Finding #4: only an identical code+port is a no-op.
         relay_mod.start_relay(pairing_code="PAIRCODE", port=19555)
         first = relay_mod._relay_instance
 
         with caplog.at_level(logging.INFO, logger=LOGGER):
-            relay_mod.start_relay(pairing_code="OTHER", port=19556)
+            relay_mod.start_relay(pairing_code="PAIRCODE", port=19555)
 
         assert relay_mod._relay_instance is first
         assert len(self.started_states) == 1
         assert "already running" in caplog.text
+
+    def test_a_second_start_with_a_new_code_updates_the_live_relay(
+        self, relay_mod
+    ):
+        # Finding #4: a re-setup on the same port must take effect — no new
+        # thread, just the new code on the live state.
+        relay_mod.start_relay(pairing_code="PAIRCODE", port=19555)
+
+        relay_mod.start_relay(pairing_code="OTHER", port=19555)
+
+        assert relay_mod._relay_instance.pairing_code == "OTHER"
+        assert len(self.started_states) == 1
+
+    def test_a_second_start_on_a_new_port_restarts(self, relay_mod):
+        # Finding #4: a new port restarts the relay instead of silently
+        # keeping the old one.
+        relay_mod.start_relay(pairing_code="PAIRCODE", port=19555)
+        first = relay_mod._relay_instance
+
+        relay_mod.start_relay(pairing_code="OTHER", port=19556)
+
+        assert relay_mod._relay_instance is not first
+        assert [s.port for s in self.started_states] == [19555, 19556]
+        assert relay_mod._relay_instance.pairing_code == "OTHER"
 
     def test_a_relay_that_never_becomes_ready_raises(self, relay_mod, monkeypatch, caplog):
         """The port is taken, or the loop died: start_relay must fail loudly
@@ -149,9 +176,11 @@ class TestStartRelay:
 
         monkeypatch.setattr(relay_mod, "_run_loop", dead_loop)
 
-        with caplog.at_level(logging.ERROR, logger=LOGGER):
-            with pytest.raises(RuntimeError, match="Relay failed to start"):
-                relay_mod.start_relay(pairing_code="PAIRCODE", port=19555)
+        with (
+            caplog.at_level(logging.ERROR, logger=LOGGER),
+            pytest.raises(RuntimeError, match="Relay failed to start"),
+        ):
+            relay_mod.start_relay(pairing_code="PAIRCODE", port=19555)
 
         assert "failed to start within 10 seconds" in caplog.text
 
@@ -545,7 +574,7 @@ class TestRotationDuringHandshake:
             returned = await relay_mod._handle_ws(FakeRequest(headers=AUTH), state)
             return state, returned
 
-        state, returned = run(scenario())
+        _, returned = run(scenario())
 
         assert seen["code"] == "PAIRCODE", "the session must record the code it proved"
         assert seen["ws"] is returned
@@ -610,7 +639,7 @@ class TestRotationDuringHandshake:
         async def scenario():
             state = make_relay_state(relay_mod, pairing_code="PAIRCODE")
             self.on_prepare = lambda: calls.append("prepared")
-            with pytest.raises(Exception):
+            with pytest.raises(aiohttp.web.HTTPForbidden):
                 await relay_mod._handle_ws(
                     FakeRequest(headers={"Authorization": "Bearer WRONGCODE"}), state
                 )
@@ -838,10 +867,10 @@ class TestServe:
         return state, ready, task
 
     def test_every_allowlisted_route_is_registered_with_its_methods(self, serve, caplog):
-        relay_mod, created = serve
+        relay_mod, _created = serve
 
         async def scenario():
-            state, ready, task = await self._run_serve(relay_mod)
+            state, _ready, task = await self._run_serve(relay_mod)
             registered = {}
             for route in state.app.router.routes():
                 registered.setdefault(route.resource.canonical, set()).add(route.method)
@@ -861,7 +890,7 @@ class TestServe:
         relay_mod, _ = serve
 
         async def scenario():
-            state, ready, task = await self._run_serve(relay_mod)
+            state, _ready, task = await self._run_serve(relay_mod)
             paths = {route.resource.canonical for route in state.app.router.routes()}
             state.shutdown_event.set()
             await asyncio.wait_for(task, 5)
@@ -874,7 +903,7 @@ class TestServe:
         monkeypatch.setenv("ANDROID_RELAY_HOST", "127.0.0.1")
 
         async def scenario():
-            state, ready, task = await self._run_serve(relay_mod)
+            state, _ready, task = await self._run_serve(relay_mod)
             state.shutdown_event.set()
             await asyncio.wait_for(task, 5)
 
@@ -890,7 +919,7 @@ class TestServe:
         monkeypatch.delenv("ANDROID_RELAY_HOST", raising=False)
 
         async def scenario():
-            state, ready, task = await self._run_serve(relay_mod)
+            state, _ready, task = await self._run_serve(relay_mod)
             state.shutdown_event.set()
             await asyncio.wait_for(task, 5)
 
@@ -904,7 +933,7 @@ class TestServe:
         monkeypatch.setattr(relay_mod, "_ssl_context", lambda: sentinel)
 
         async def scenario():
-            state, ready, task = await self._run_serve(relay_mod)
+            state, _ready, task = await self._run_serve(relay_mod)
             state.shutdown_event.set()
             await asyncio.wait_for(task, 5)
 
@@ -916,7 +945,7 @@ class TestServe:
         relay_mod, created = serve
 
         async def scenario():
-            state, ready, task = await self._run_serve(relay_mod)
+            state, _ready, task = await self._run_serve(relay_mod)
             state.shutdown_event.set()
             await asyncio.wait_for(task, 5)
 
@@ -929,7 +958,7 @@ class TestServe:
 
         async def scenario():
             with caplog.at_level(logging.INFO, logger=LOGGER):
-                state, ready, task = await self._run_serve(relay_mod)
+                state, _ready, task = await self._run_serve(relay_mod)
                 state.shutdown_event.set()
                 await asyncio.wait_for(task, 5)
 
@@ -945,7 +974,7 @@ class TestServe:
 
         async def scenario():
             with caplog.at_level(logging.WARNING, logger=LOGGER):
-                state, ready, task = await self._run_serve(relay_mod)
+                state, _ready, task = await self._run_serve(relay_mod)
                 state.shutdown_event.set()
                 await asyncio.wait_for(task, 5)
 
@@ -958,7 +987,7 @@ class TestServe:
 
         async def scenario():
             with caplog.at_level(logging.WARNING, logger=LOGGER):
-                state, ready, task = await self._run_serve(relay_mod)
+                state, _ready, task = await self._run_serve(relay_mod)
                 state.shutdown_event.set()
                 await asyncio.wait_for(task, 5)
 
@@ -994,7 +1023,7 @@ class TestServe:
         forwarded = []
 
         async def scenario():
-            state, ready, task = await self._run_serve(relay_mod)
+            state, _ready, task = await self._run_serve(relay_mod)
 
             class AnsweringSocket(FakePhoneSocket):
                 async def send_json(self, command):
@@ -1051,7 +1080,7 @@ class TestServe:
         relay_mod, _ = serve
 
         async def scenario():
-            state, ready, task = await self._run_serve(relay_mod)
+            state, _ready, task = await self._run_serve(relay_mod)
             route = next(
                 r for r in state.app.router.routes() if r.resource.canonical == "/ws"
             )
@@ -1066,7 +1095,7 @@ class TestServe:
         relay_mod, _ = serve
 
         async def scenario():
-            state, ready, task = await self._run_serve(relay_mod)
+            state, _ready, task = await self._run_serve(relay_mod)
             socket = FakePhoneSocket()
             state.phone_ws = socket
             future = state.loop.create_future()
@@ -1286,9 +1315,11 @@ class TestHandleWsAuth:
             state = make_relay_state(relay_mod, pairing_code="PAIRCODE")
             relay_mod._auth_blocked["203.0.113.9"] = time.monotonic() + 300
             request = FakeRequest(headers=AUTH, remote="203.0.113.9")
-            with caplog.at_level(logging.WARNING, logger=LOGGER):
-                with pytest.raises(aiohttp.web.HTTPTooManyRequests):
-                    await relay_mod._handle_ws(request, state)
+            with (
+                caplog.at_level(logging.WARNING, logger=LOGGER),
+                pytest.raises(aiohttp.web.HTTPTooManyRequests),
+            ):
+                await relay_mod._handle_ws(request, state)
 
         run(scenario())
 
@@ -1298,8 +1329,10 @@ class TestHandleWsAuth:
         async def scenario():
             state = make_relay_state(relay_mod, pairing_code="PAIRCODE")
             request = FakeRequest(headers={"Authorization": "Bearer WRONGCODE"})
-            with caplog.at_level(logging.WARNING, logger=LOGGER):
-                with pytest.raises(aiohttp.web.HTTPForbidden):
+            with (
+                caplog.at_level(logging.WARNING, logger=LOGGER),
+                pytest.raises(aiohttp.web.HTTPForbidden),
+            ):
                     await relay_mod._handle_ws(request, state)
             return state
 

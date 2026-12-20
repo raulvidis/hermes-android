@@ -4,6 +4,10 @@ import com.google.gson.JsonObject
 import com.hermesandroid.bridge.executor.ActionExecutor
 import com.hermesandroid.bridge.model.DeviceCapabilities
 import com.hermesandroid.bridge.power.BatteryMonitor
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.MEDIA_ACTIONS
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.err
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.nonBlank
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.optString
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -85,29 +89,35 @@ internal object DeviceCommands {
     }
 
     suspend fun call(body: JsonObject): Pair<Any, Int> {
+        val number = body.nonBlank("number") ?: return err("Missing number")
         if (!DeviceCapabilities.hasTelephony) {
             return mapOf("success" to false, "error" to "Phone calls not available on this device") to 200
         }
-        val number = body.get("number")?.asString ?: ""
         val result = ActionExecutor.makeCall(number)
         return result to 200
     }
 
     suspend fun media(body: JsonObject): Pair<Any, Int> {
-        val action = body.get("action")?.asString ?: ""
+        val action = body.nonBlank("action")
+            ?.takeIf { it in MEDIA_ACTIONS }
+            ?: return err("Missing or unknown action (play|pause|toggle|next|previous)")
         val result = ActionExecutor.mediaControl(action)
         return result to 200
     }
 
     suspend fun contacts(params: JsonObject): Pair<Any, Int> {
+        val query = bodyOrParamsQuery(params)
+            ?: return err("Missing query")
         if (!DeviceCapabilities.hasTelephony) {
             return mapOf("success" to false, "error" to "Contacts not available on this device") to 200
         }
-        val query = params.get("query")?.asString ?: ""
-        val limit = params.get("limit")?.asString?.toIntOrNull() ?: 20
+        val limit = params.optString("limit")?.toIntOrNull()?.coerceIn(1, 100) ?: 20
         val result = withContext(Dispatchers.IO) {
             ActionExecutor.searchContacts(query, limit)
         }
         return result to 200
     }
+
+    private fun bodyOrParamsQuery(params: JsonObject): String? =
+        params.nonBlank("query") ?: params.optString("query")?.takeIf { it.isNotBlank() }
 }

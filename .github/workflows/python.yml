@@ -18,7 +18,6 @@ on:
       - 'hermes-android-plugin/**'
       - 'pyproject.toml'
       - 'setup.py'
-      - 'requirements.txt'
       # Non-Python files the suite reads: the allowlist tests pin _ROUTES to
       # docs/architecture.md and to the bridge's Kotlin routes, and the version
       # test reads build.gradle.kts. An edit to any of them alone can break the
@@ -36,7 +35,6 @@ on:
       - 'hermes-android-plugin/**'
       - 'pyproject.toml'
       - 'setup.py'
-      - 'requirements.txt'
       # Non-Python files the suite reads: the allowlist tests pin _ROUTES to
       # docs/architecture.md and to the bridge's Kotlin routes, and the version
       # test reads build.gradle.kts. An edit to any of them alone can break the
@@ -76,6 +74,9 @@ jobs:
 
       - name: Install
         run: pip install -e ".[dev]"
+
+      - name: Lint
+        run: ruff check tools/ tests/
 
       - name: Test
         run: pytest -q

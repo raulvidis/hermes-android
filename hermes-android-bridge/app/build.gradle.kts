@@ -5,14 +5,14 @@ plugins {
 
 android {
     namespace = "com.hermesandroid.bridge"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.hermesandroid.bridge"
         minSdk = 26
-        targetSdk = 34
-        versionCode = 4
-        versionName = "0.5.0"
+        targetSdk = 35
+        versionCode = 5
+        versionName = "0.6.0"
     }
 
     buildFeatures {
@@ -57,6 +57,8 @@ android {
     testOptions {
         unitTests {
             isReturnDefaultValues = true
+            // Finding #49/#52: layout inflation tests need the real resources.
+            isIncludeAndroidResources = true
         }
     }
 }
@@ -68,9 +70,9 @@ dependencies {
     implementation(libs.ktor.serialization.gson)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.gson)
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation(libs.okhttp)
     // WebSocket-capable local peer for RelayClient tests; pinned to the okhttp version above.
-    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation(libs.mockwebserver)
     testImplementation(libs.junit)
     testImplementation(libs.mockk)
     testImplementation(libs.robolectric)

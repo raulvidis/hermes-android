@@ -1,24 +1,27 @@
 [Unit]
-Description=Hermes Android Bridge Relay
+Description=Hermes Android Bridge Relay (user service)
 Documentation=https://github.com/raulvidis/hermes-android
 After=network-online.target
 Wants=network-online.target
 
 [Service]
+# User unit (finding #57): install with
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/hermes-android-relay.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now hermes-android-relay
+# No root, no hardcoded /opt paths — everything resolves under %h.
 Type=simple
-ExecStart=/usr/bin/python3 /opt/hermes-android/contrib/hermes-relay-daemon.py
-WorkingDirectory=/opt/hermes-android
-EnvironmentFile=-%h/.hermes/.env
+ExecStart=/usr/bin/python3 %h/hermes-android/contrib/hermes-relay-daemon.py
+WorkingDirectory=%h/hermes-android
+EnvironmentFile=%h/.hermes/.env
 Restart=on-failure
 RestartSec=5
 StartLimitBurst=5
 StartLimitIntervalSec=60
 
 NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=%h/.hermes
 PrivateTmp=true
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

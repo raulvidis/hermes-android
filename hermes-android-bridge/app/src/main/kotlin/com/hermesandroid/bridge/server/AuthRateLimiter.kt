@@ -8,7 +8,7 @@ import java.util.concurrent.ConcurrentHashMap
  * Mirrors the policy enforced by the Python relay (`android_relay.py`):
  * [maxAttempts] failures within a sliding [windowMs] window block the IP for
  * [blockMs]. The bridge binds `0.0.0.0:8765` by default, so without this a
- * host on a shared/hostile network can brute-force the 6-char pairing code
+ * host on a shared/hostile network can brute-force the pairing code
  * directly, bypassing the relay's own throttle. A cracked code yields full
  * remote control of the device.
  *
@@ -20,7 +20,10 @@ internal class AuthRateLimiter(
     private val windowMs: Long = 60_000L,
     private val blockMs: Long = 300_000L,
     private val cleanupIntervalMs: Long = 120_000L,
-    private val now: () -> Long = { System.currentTimeMillis() },
+    // Finding #48: monotonic clock (elapsedRealtime) — a wall-clock change
+    // (NTP step, user, timezone) must not shrink or extend blocks. `now`
+    // stays injectable so throttle vectors are deterministic under test.
+    private val now: () -> Long = { android.os.SystemClock.elapsedRealtime() },
 ) {
     private val failures = ConcurrentHashMap<String, MutableList<Long>>()
     private val blocked = ConcurrentHashMap<String, Long>()

@@ -7,7 +7,7 @@ hermes-android gives a remote AI agent full control of an Android device via Acc
 ## Current Security Model
 
 ### Authentication
-- **Pairing code**: A random 6-character alphanumeric code generated on the phone
+- **Pairing code**: A random 12-character alphanumeric code generated on the phone (older 6-character codes stay valid until regenerated)
 - The phone and server must share this code to establish a connection
 - Codes use characters `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no ambiguous 0/O/1/I)
 - **One code, three trust boundaries**: the same secret authenticates the relay
@@ -50,12 +50,12 @@ hermes-android gives a remote AI agent full control of an Android device via Acc
 ### Connection Architecture
 - The phone connects **out** to the relay (NAT-friendly); the relay accepts one
   phone at a time and proxies every tool command to it
-- **The phone also listens.** `BridgeApplication.onCreate` starts a Ktor HTTP
-  server bound to `0.0.0.0:8765` for the lifetime of the app process, for USB/LAN
-  development. There is no UI toggle and no way to stop it short of disabling the
-  app, so "the phone is never directly exposed" is **not** true: anything on the
-  same Wi-Fi can reach it and attempt to authenticate. It is guarded only by the
-  same pairing code plus a per-IP throttle — and that throttle buckets the socket
+- **The phone listens only when asked.** The Ktor HTTP server bound to
+  `0.0.0.0:8765` starts only when the in-app USB/LAN dev toggle is enabled
+  (off by default) and stops when it is switched off, so relay-mode users
+  expose nothing on the LAN. When enabled, anything on the same Wi-Fi can
+  reach it and attempt to authenticate. It is guarded only by the same
+  pairing code plus a per-IP throttle — and that throttle buckets the socket
   peer, so behind the reverse proxy this document recommends every caller shares
   one bucket (ROUTE-1 and AUTH-2 in the audit; both open product/architecture
   decisions).

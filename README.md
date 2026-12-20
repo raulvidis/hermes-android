@@ -9,7 +9,7 @@ Phone (home WiFi)  ──WebSocket──>  Hermes Server (cloud)  <──HTTP─
                                    relay on port 8766
 ```
 
-The phone connects **out** to your Hermes server — works behind any NAT, no port forwarding, no VPN, no USB. Just a 6-character pairing code.
+The phone connects **out** to your Hermes server — works behind any NAT, no port forwarding, no VPN, no USB. Just a pairing code (12 characters on new installs).
 
 ## Repository Structure
 
@@ -34,7 +34,7 @@ mkdir -p ~/.hermes/plugins
 cp -r hermes-android-plugin ~/.hermes/plugins/hermes-android
 ```
 
-Restart hermes — run `/plugins` to verify. Should show: `✓ hermes-android v0.5.0 (42 tools)`
+Restart hermes — run `/plugins` to verify. Should show: `✓ hermes-android v0.6.0 (42 tools)`
 
 ## Quick Start
 
@@ -75,7 +75,7 @@ Tell hermes (via Telegram, Discord, etc):
 ```
 Connect to my phone, code is <CODE>
 ```
-Where `<CODE>` is the 6-character pairing code shown in the app.
+Where `<CODE>` is the pairing code shown in the app (12 characters on new installs; older 6-character codes still work).
 
 Hermes will reply with the server address. Enter it in the app and tap **Connect**.
 
@@ -196,7 +196,7 @@ yourself, and needs Termux's *Allow external apps* enabled — see
 **Android app (Kotlin):**
 - AccessibilityService reads the UI tree and performs taps/types/swipes
 - WebSocket client (OkHttp) connects out to the Hermes server
-- Ktor HTTP server on port 8765 for local/USB development (fixed port)
+- Ktor HTTP server on port 8765 for local/USB development (fixed port, opt-in via the in-app toggle)
 - Pairing code authentication
 - Screenshot capture via AccessibilityService API
 - Terminal-themed UI
@@ -215,8 +215,9 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
   drops the live relay session and re-dials with the new one; `android_setup`
   pushes a new code to an already-running relay and closes sessions using the old
   one
-- Phone connects out to the relay — but it also listens on `0.0.0.0:8765` for
-  direct USB/LAN use, with no toggle, so it is reachable from the local network
+- Phone connects out to the relay — and it listens on `0.0.0.0:8765` for direct
+  USB/LAN use only when the in-app dev-server toggle is on (off by default),
+  so relay-mode users expose nothing on the local network
 - `wss://` when you ask for it: the scheme you type wins, and a bare relay host
   dials plaintext `ws://` (the phone cannot know whether the relay was given a
   certificate). `android_setup` prints the address with the scheme the relay is
@@ -238,9 +239,9 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
 pip install -e ".[dev]"
 python -m pytest tests/
 
-# Android build
+# Android build + unit tests
 cd hermes-android-bridge
-./gradlew assembleDebug
+./gradlew testDebugUnitTest assembleDebug
 ```
 
 ## Roadmap

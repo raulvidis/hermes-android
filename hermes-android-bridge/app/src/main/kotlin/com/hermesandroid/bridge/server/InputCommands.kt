@@ -2,6 +2,14 @@ package com.hermesandroid.bridge.server
 
 import com.google.gson.JsonObject
 import com.hermesandroid.bridge.executor.ActionExecutor
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.DIRECTIONS
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.DISTANCES
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.PRESS_KEYS
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.err
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.int
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.long
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.nonBlank
+import com.hermesandroid.bridge.server.CommandDispatcher.Validation.str
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -12,13 +20,19 @@ import kotlinx.coroutines.withContext
  *
  * Implementation detail of [CommandDispatcher] — the (method, path) routes are
  * declared in its table; these handlers hold the endpoint behaviour.
+ *
+ * Finding #18: every handler validates at this boundary. Direct :8765
+ * callers bypass the Python schemas, and empty strings previously executed.
  */
 internal object InputCommands {
 
     suspend fun tap(body: JsonObject): Pair<Any, Int> {
-        val x = body.get("x")?.asInt
-        val y = body.get("y")?.asInt
-        val nodeId = body.get("nodeId")?.asString
+        val x = body.int("x")
+        val y = body.int("y")
+        val nodeId = body.nonBlank("nodeId")
+        if (nodeId == null && (x == null || y == null)) {
+            return err("Provide either (x, y) or nodeId")
+        }
         val result = withContext(Dispatchers.Main) {
             ActionExecutor.tap(x, y, nodeId)
         }
@@ -26,8 +40,8 @@ internal object InputCommands {
     }
 
     suspend fun tapText(body: JsonObject): Pair<Any, Int> {
-        val text = body.get("text")?.asString ?: ""
-        val exact = body.get("exact")?.asBoolean ?: false
+        val text = body.nonBlank("text") ?: return err("Missing text")
+        val exact = body.get("exact")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
         val result = withContext(Dispatchers.Main) {
             ActionExecutor.tapText(text, exact)
         }
@@ -35,8 +49,11 @@ internal object InputCommands {
     }
 
     suspend fun type(body: JsonObject): Pair<Any, Int> {
-        val text = body.get("text")?.asString ?: ""
-        val clearFirst = body.get("clearFirst")?.asBoolean ?: false
+        val text = body.str("text") ?: ""
+        val clearFirst = body.get("clearFirst")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
+        if (text.isBlank() && !clearFirst) {
+            return err("Missing text (or set clearFirst to clear the field)")
+        }
         val result = withContext(Dispatchers.Main) {
             ActionExecutor.typeText(text, clearFirst)
         }
@@ -44,8 +61,13 @@ internal object InputCommands {
     }
 
     suspend fun swipe(body: JsonObject): Pair<Any, Int> {
-        val direction = body.get("direction")?.asString ?: ""
-        val distance = body.get("distance")?.asString ?: "medium"
+        val direction = body.nonBlank("direction")
+            ?.takeIf { it in DIRECTIONS }
+            ?: return err("Missing or unknown direction (up|down|left|right)")
+        val distance = body.str("distance") ?: "medium"
+        if (distance !in DISTANCES) {
+            return err("Unknown distance (short|medium|long)")
+        }
         val result = withContext(Dispatchers.Main) {
             ActionExecutor.swipe(direction, distance)
         }
@@ -53,14 +75,18 @@ internal object InputCommands {
     }
 
     suspend fun pressKey(body: JsonObject): Pair<Any, Int> {
-        val key = body.get("key")?.asString ?: ""
+        val key = body.nonBlank("key")
+            ?.takeIf { it in PRESS_KEYS }
+            ?: return err("Missing or unknown key (back|home|recents|notifications|power|quick_settings|lock_screen|take_screenshot|wake)")
         val result = ActionExecutor.pressKey(key)
         return result to 200
     }
 
     suspend fun scroll(body: JsonObject): Pair<Any, Int> {
-        val direction = body.get("direction")?.asString ?: ""
-        val nodeId = body.get("nodeId")?.asString
+        val direction = body.nonBlank("direction")
+            ?.takeIf { it in DIRECTIONS }
+            ?: return err("Missing or unknown direction (up|down|left|right)")
+        val nodeId = body.nonBlank("nodeId")
         val result = withContext(Dispatchers.Main) {
             ActionExecutor.scroll(direction, nodeId)
         }
@@ -73,16 +99,19 @@ internal object InputCommands {
     }
 
     suspend fun clipboardWrite(body: JsonObject): Pair<Any, Int> {
-        val text = body.get("text")?.asString ?: ""
+        val text = body.str("text") ?: return err("Missing text")
         val result = ActionExecutor.clipboardWrite(text)
         return result to 200
     }
 
     suspend fun longPress(body: JsonObject): Pair<Any, Int> {
-        val x = body.get("x")?.asInt
-        val y = body.get("y")?.asInt
-        val nodeId = body.get("nodeId")?.asString
-        val duration = body.get("duration")?.asLong ?: 500L
+        val x = body.int("x")
+        val y = body.int("y")
+        val nodeId = body.nonBlank("nodeId")
+        if (nodeId == null && (x == null || y == null)) {
+            return err("Provide either (x, y) or nodeId")
+        }
+        val duration = (body.long("duration") ?: 500L).coerceAtLeast(0L)
         val result = withContext(Dispatchers.Main) {
             ActionExecutor.longPress(x, y, nodeId, duration)
         }
@@ -90,11 +119,11 @@ internal object InputCommands {
     }
 
     suspend fun drag(body: JsonObject): Pair<Any, Int> {
-        val startX = body.get("startX")?.asInt ?: 0
-        val startY = body.get("startY")?.asInt ?: 0
-        val endX = body.get("endX")?.asInt ?: 0
-        val endY = body.get("endY")?.asInt ?: 0
-        val duration = body.get("duration")?.asLong ?: 500L
+        val startX = body.int("startX") ?: return err("Missing startX")
+        val startY = body.int("startY") ?: return err("Missing startY")
+        val endX = body.int("endX") ?: return err("Missing endX")
+        val endY = body.int("endY") ?: return err("Missing endY")
+        val duration = (body.long("duration") ?: 500L).coerceAtLeast(0L)
         val result = withContext(Dispatchers.Main) {
             ActionExecutor.drag(startX, startY, endX, endY, duration)
         }
@@ -102,10 +131,13 @@ internal object InputCommands {
     }
 
     suspend fun pinch(body: JsonObject): Pair<Any, Int> {
-        val x = body.get("x")?.asInt ?: 0
-        val y = body.get("y")?.asInt ?: 0
-        val scale = body.get("scale")?.asFloat ?: 1.5f
-        val duration = body.get("duration")?.asLong ?: 300L
+        val x = body.int("x") ?: return err("Missing x")
+        val y = body.int("y") ?: return err("Missing y")
+        val scale = body.get("scale")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asFloat ?: 1.5f
+        if (scale <= 0f) {
+            return err("scale must be > 0")
+        }
+        val duration = (body.long("duration") ?: 300L).coerceAtLeast(0L)
         val result = withContext(Dispatchers.Main) {
             ActionExecutor.pinch(x, y, scale, duration)
         }

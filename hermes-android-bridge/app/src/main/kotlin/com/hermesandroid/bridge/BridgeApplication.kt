@@ -19,7 +19,12 @@ class BridgeApplication : Application() {
         PairingManager.init(applicationContext)
         DeviceCapabilities.init(applicationContext)
         WakeLockManager.init(applicationContext)
-        BridgeServer.start(port = 8765)
+        BridgeServer.init(applicationContext)
+        // Finding #1: the LAN HTTP server starts only when the user
+        // explicitly enabled the USB/LAN dev toggle — never by default.
+        if (BridgeServer.isDevModeEnabled()) {
+            BridgeServer.start(port = 8765)
+        }
 
         // Initialize relay client and auto-connect if previously configured
         RelayClient.init(applicationContext)
