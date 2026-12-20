@@ -8,10 +8,15 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +25,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -28,6 +34,7 @@ class MicrophoneRecorderService : Service() {
 
     companion object {
         internal const val MAX_DURATION_SECONDS = 30 * 60
+        private const val TAG = "MicRecorderService"
         private const val CHANNEL_ID = "hermes_bridge_mic"
         private const val NOTIFICATION_ID = 1001
         private const val SAMPLE_RATE = 16_000
@@ -53,6 +60,40 @@ class MicrophoneRecorderService : Service() {
          */
         internal const val ABANDONED_RECORDING_MESSAGE =
             "Recorder service was destroyed before the recording completed"
+
+        /** What `/mic_status` reports when the system refuses the microphone foreground service. */
+        internal const val BACKGROUND_START_MESSAGE =
+            "Microphone can't start while the app is in the background on this Android version — " +
+                "open Hermes Bridge or keep it in the foreground"
+
+        /**
+         * Reported instead of READY for a recording that is exact digital
+         * silence. Android 11-13 do not refuse a microphone FGS started from
+         * the background; they hand it all-zero audio instead, and an agent
+         * would otherwise transcribe nothing and conclude nobody spoke.
+         */
+        internal const val SILENT_RECORDING_MESSAGE =
+            "Recording was silent — microphone access was likely denied by the system " +
+                "(is Hermes Bridge in the background?)"
+
+        /** The error to publish for a completed recording, or null if it is READY. */
+        internal fun silentRecordingError(bytesWritten: Long, peakAmplitude: Int): String? =
+            SILENT_RECORDING_MESSAGE.takeIf { bytesWritten > 0L && peakAmplitude == 0 }
+
+        /**
+         * User-facing reason for a failed startForegroundService() call.
+         * ForegroundServiceStartNotAllowedException (API 31+) is an
+         * IllegalStateException; while-in-use denials surface as
+         * SecurityException.
+         */
+        internal fun startFailureMessage(error: Throwable): String {
+            val type = error.javaClass.simpleName
+            return if (error is IllegalStateException || error is SecurityException) {
+                "$BACKGROUND_START_MESSAGE ($type)"
+            } else {
+                "Could not start microphone service ($type)"
+            }
+        }
 
         fun start(context: Context, durationSec: Int = 0) {
             require(durationSec in 0..MAX_DURATION_SECONDS) {
@@ -102,19 +143,63 @@ class MicrophoneRecorderService : Service() {
     @Volatile
     internal var ownedFileName: String? = null
 
+    /** Whether startForeground() last succeeded; notification refreshes are skipped otherwise. */
+    @Volatile
+    private var inForeground = false
+
+    /**
+     * Test seam replacing the platform startForeground() call, so a test can
+     * reproduce the system refusing the microphone FGS. Null in production.
+     */
+    internal var foregroundStarter: ((Notification) -> Unit)? = null
+
+    /** Latest delivered startId; only touched on the main thread. */
+    private var lastStartId = 0
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** Set by onDestroy; only touched on the main thread. */
+    private var destroyed = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("Preparing microphone…"))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action ?: ACTION_START) {
-            ACTION_STOP -> requestStop()
-            else -> startRecording(intent?.getIntExtra(EXTRA_DURATION, 0) ?: 0)
+        lastStartId = startId
+        val action = intent?.action ?: ACTION_START
+        val recording = isRecording.get()
+        // Every command arrives via startForegroundService(), so each one must
+        // reach startForeground(). A refusal (Android 14's while-in-use rule
+        // for a microphone FGS started from the background) is never allowed
+        // to propagate: on the main thread it would crash the whole bridge.
+        val text = when {
+            action == ACTION_STOP && recording -> "Finalizing recording…"
+            action == ACTION_STOP -> "Stopping microphone…"
+            recording -> "Recording…"
+            else -> "Preparing microphone…"
         }
+        val foreground = enterForeground(buildNotification(text))
+
+        if (action == ACTION_STOP) {
+            requestStop()
+            return START_NOT_STICKY
+        }
+        if (!foreground) {
+            if (!recording) {
+                // The /mic_start reservation can never be fulfilled now.
+                if (MicrophoneRecordingState.snapshot().isAwaitingRecorder) {
+                    MicrophoneRecordingState.markError(BACKGROUND_START_MESSAGE)
+                }
+                stopForegroundCompat()
+                stopSelfResult(lastStartId)
+            }
+            return START_NOT_STICKY
+        }
+        startRecording(intent?.getIntExtra(EXTRA_DURATION, 0) ?: 0)
         return START_NOT_STICKY
     }
 
@@ -175,6 +260,8 @@ class MicrophoneRecorderService : Service() {
         recorder = audioRecord
         recordingJob = scope.launch {
             var writer: WavFileWriter? = null
+            var outcome: Outcome? = null
+            var peak = 0
             try {
                 writer = WavFileWriter(pending, SAMPLE_RATE)
                 audioRecord.startRecording()
@@ -200,6 +287,8 @@ class MicrophoneRecorderService : Service() {
                         AudioRecord.READ_BLOCKING,
                     )
                     if (read > 0) {
+                        // Measured before gain: a system-silenced mic delivers exact zeros.
+                        peak = maxOf(peak, PcmSampleProcessor.peakAmplitude(samples, read))
                         PcmSampleProcessor.applyRecordingGain(samples, read)
                         writer.write(samples, read)
                         MicrophoneRecordingState.markRecording(writer.totalSamples * 2L)
@@ -213,17 +302,20 @@ class MicrophoneRecorderService : Service() {
                 safelyStop(audioRecord)
                 val completed = writer.finish()
                 MicrophoneRecordingFiles.enforceRetention(this@MicrophoneRecorderService)
-                MicrophoneRecordingState.markReady(completed, writer.totalSamples * 2L)
-                updateNotification("Recording ready")
+                outcome = Outcome.Ready(completed, writer.totalSamples * 2L)
             } catch (cancelled: CancellationException) {
-                finalizeInterruptedWriter(writer)
+                outcome = finalizeInterruptedWriter(writer)
                 throw cancelled
             } catch (error: Throwable) {
-                val recovered = finalizeInterruptedWriter(writer)
-                val message = safeError("Microphone recording failed", error)
-                MicrophoneRecordingState.markError(message)
-                updateNotification(if (recovered) "Recording stopped with an error" else message)
+                // Keep whatever audio was captured; the session still reports ERROR.
+                finalizeInterruptedWriter(writer)
+                outcome = Outcome.Failed(safeError("Microphone recording failed", error))
             } finally {
+                // Release everything BEFORE the terminal state is published. A
+                // client that sees READY/ERROR and immediately sends /mic_start
+                // used to find isRecording still set (its START was silently
+                // dropped and later reported as "destroyed before completion"),
+                // or had its new recording killed by this job's stopSelf().
                 safelyStop(audioRecord)
                 runCatching { audioRecord.release() }
                 if (recorder === audioRecord) recorder = null
@@ -231,26 +323,63 @@ class MicrophoneRecorderService : Service() {
                 isRecording.set(false)
                 stopRequested.set(false)
                 recordingJob = null
-                stopForegroundCompat()
-                // A STOP command has a newer startId than the original START.
-                // stopSelfResult(startId) would therefore leave this service
-                // alive after finalization.
-                stopSelf()
+                publishOutcome(outcome, peak)
+                finishService()
             }
         }
     }
 
-    private fun finalizeInterruptedWriter(writer: WavFileWriter?): Boolean {
+    /** Terminal result of one recording, published only after cleanup. */
+    private sealed class Outcome {
+        class Ready(val file: File, val bytesWritten: Long) : Outcome()
+        class Failed(val message: String) : Outcome()
+    }
+
+    private fun publishOutcome(outcome: Outcome?, peak: Int) {
+        when (outcome) {
+            // The WAV is kept either way; only the reported phase differs.
+            is Outcome.Ready -> {
+                val silent = silentRecordingError(outcome.bytesWritten, peak)
+                if (silent != null) {
+                    MicrophoneRecordingState.markError(silent)
+                } else {
+                    MicrophoneRecordingState.markReady(outcome.file, outcome.bytesWritten)
+                }
+            }
+            is Outcome.Failed -> MicrophoneRecordingState.markError(outcome.message)
+            // Cancelled with no audio: onDestroy, or the F16 completion handler
+            // that runs after this, settles the phase.
+            null -> Unit
+        }
+    }
+
+    private fun finalizeInterruptedWriter(writer: WavFileWriter?): Outcome.Ready? {
         if (writer == null || writer.totalSamples == 0L) {
             writer?.abort()
-            return false
+            return null
         }
         return runCatching {
             MicrophoneRecordingState.markFinalizing(writer.totalSamples * 2L)
             val completed = writer.finish()
             MicrophoneRecordingFiles.enforceRetention(this)
-            MicrophoneRecordingState.markReady(completed, writer.totalSamples * 2L)
-        }.isSuccess
+            Outcome.Ready(completed, writer.totalSamples * 2L)
+        }.getOrNull()
+    }
+
+    /**
+     * Leaves the foreground and stops the service once a recording is over.
+     * Runs on the main thread so it is serialized with onStartCommand: it is a
+     * no-op if a new recording started meanwhile, and stopSelfResult(latest
+     * startId) refuses while a newer command is still pending delivery. A STOP
+     * has a newer startId than its START and is delivered first, so a stopped
+     * recording still shuts the service down.
+     */
+    private fun finishService() {
+        mainHandler.post {
+            if (destroyed || isRecording.get()) return@post
+            stopForegroundCompat()
+            stopSelfResult(lastStartId)
+        }
     }
 
     private fun requestStop() {
@@ -265,7 +394,7 @@ class MicrophoneRecorderService : Service() {
                 MicrophoneRecordingState.markError("Recording stopped before it completed")
             }
             stopForegroundCompat()
-            stopSelf()
+            stopSelfResult(lastStartId)
             return
         }
         stopRequested.set(true)
@@ -282,7 +411,7 @@ class MicrophoneRecorderService : Service() {
         MicrophoneRecordingState.markError(message)
         updateNotification(message)
         stopForegroundCompat()
-        stopSelf()
+        stopSelfResult(lastStartId)
     }
 
     private fun safelyStop(audioRecord: AudioRecord?) {
@@ -314,13 +443,41 @@ class MicrophoneRecorderService : Service() {
             .build()
     }
 
+    /**
+     * Enters (or refreshes) the microphone foreground state. Returns false
+     * instead of throwing when the system refuses: Android 14+ throws
+     * SecurityException for a microphone FGS started from the background, and
+     * Android 12+ may throw ForegroundServiceStartNotAllowedException (an
+     * IllegalStateException).
+     */
+    private fun enterForeground(notification: Notification): Boolean =
+        try {
+            val starter = foregroundStarter
+            if (starter != null) {
+                starter(notification)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            inForeground = true
+            true
+        } catch (error: SecurityException) {
+            Log.w(TAG, "Microphone foreground start refused (${error.javaClass.simpleName})")
+            false
+        } catch (error: IllegalStateException) {
+            Log.w(TAG, "Microphone foreground start refused (${error.javaClass.simpleName})")
+            false
+        }
+
     private fun updateNotification(text: String) {
         // Updating the existing foreground-service notification this way does
         // not require the Android 13 POST_NOTIFICATIONS runtime permission.
-        startForeground(NOTIFICATION_ID, buildNotification(text))
+        if (inForeground) enterForeground(buildNotification(text))
     }
 
     private fun stopForegroundCompat() {
+        inForeground = false
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
@@ -328,6 +485,9 @@ class MicrophoneRecorderService : Service() {
         "$prefix (${error.javaClass.simpleName})"
 
     override fun onDestroy() {
+        destroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
+        inForeground = false
         stopRequested.set(true)
         isRecording.set(false)
         // The system can destroy the service before the record loop starts, with
