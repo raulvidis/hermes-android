@@ -133,9 +133,17 @@ internal object InputCommands {
     suspend fun pinch(body: JsonObject): Pair<Any, Int> {
         val x = body.int("x") ?: return err("Missing x")
         val y = body.int("y") ?: return err("Missing y")
-        val scale = body.get("scale")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asFloat ?: 1.5f
-        if (scale <= 0f) {
-            return err("scale must be > 0")
+        val scaleValue = body.get("scale")
+        val scale = when {
+            scaleValue == null || scaleValue.isJsonNull -> 1.5f
+            !scaleValue.isJsonPrimitive || !scaleValue.asJsonPrimitive.isNumber ->
+                return err("scale must be a number")
+            else -> scaleValue.asJsonPrimitive.asFloat
+        }
+        // Reject before dispatching to the main thread: a scale of 1 never
+        // moves the fingers, and <= 0 / NaN / Infinity build a nonsensical path.
+        ActionExecutor.pinchScaleError(scale)?.let { error ->
+            return err(error)
         }
         val duration = (body.long("duration") ?: 300L).coerceAtLeast(0L)
         val result = withContext(Dispatchers.Main) {
