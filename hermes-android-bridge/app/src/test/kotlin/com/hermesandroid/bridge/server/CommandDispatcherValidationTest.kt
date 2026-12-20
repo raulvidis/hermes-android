@@ -144,7 +144,7 @@ class CommandDispatcherValidationTest {
         )
 
         assertEquals(400, status)
-        assertEquals("scale must be > 0", error(result))
+        assertEquals("scale must be greater than 0", error(result))
     }
 
     @Test

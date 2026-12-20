@@ -66,7 +66,7 @@ class CommandDispatcherPinchTest {
 
     @Test
     fun `non-numeric scale is rejected with 400`() = runTest {
-        val body = JsonObject().apply { addProperty("scale", "big") }
+        val body = bodyWithScale(0).apply { addProperty("scale", "big") }
         val (raw, status) = pinch(body)
         assertEquals(400, status)
         assertEquals("scale must be a number", error(raw))
